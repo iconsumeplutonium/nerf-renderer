@@ -4,76 +4,37 @@
 
 std::vector<int> resolutions = {16, 22, 30, 42, 58, 80, 111, 153, 212, 294, 406, 561, 776, 1072, 1482, 2048};
 
+#define c000 0
+#define c001 1
+#define c010 2
+#define c011 3
+#define c100 4
+#define c101 5
+#define c110 6
+#define c111 7
+
 inline float lerp(float a, float b, float p) {
 	float t = (a - p) / (b - a);
 	return (1.0f - t) * a + t * b; 
 }
 
-inline vec2 bilerp(vec2 a, vec2 b, vec2 c, vec2 d, vec2 p) {
-	//     temp1
-	// a +--.-+ b
-	//   |  p |
-	// c +--.-+ d
-	//     temp2
-
-	vec2 temp1 = v2(lerp(a.x, b.x, p.x), a.y);
-	vec2 temp2 = v2(lerp(c.x, d.x, p.x), c.y);
-
-	return v2(temp1.x, lerp(temp1.y, temp2.y, p.y));
+inline vec2 v2lerp(vec2 a, vec2 b, float t) {
+	return {lerp(a.x, b.x, t), lerp(a.y, b.y, t)};
 }
 
-enum Plane {
-	YZ_PLANE,
-	XZ_PLANE,
-	XY_PLANE,
-};
+// adapted from https://en.wikipedia.org/wiki/Trilinear_interpolation#Formulation
+vec2 trilerp(const vec3& p, const vec3& floorP, const std::vector<vec2>& features) {
+	vec3 fractional = v3sub(p, floorP);
 
-inline vec3 bilerp(vec3 a, vec3 b, vec3 c, vec3 d, vec3 p, Plane axisToIgnore) {
-	switch (axisToIgnore) {
-		case Plane::YZ_PLANE: // ignore x axis, treat as bilerp on y/z plane
-			vec2 r = bilerp(
-				v2(a.y, a.z),
-				v2(b.y, b.z),
-				v2(c.y, c.z),
-				v2(d.y, d.z),
-				v2(p.y, p.z)
-			);
-			return v3(a.x, r.x, r.y);
-		case Plane::XZ_PLANE: // ignore y axis, treat as bilerp on x/z plane
-			vec2 r1 = bilerp(
-				v2(a.x, a.z),
-				v2(b.x, b.z),
-				v2(c.x, c.z),
-				v2(d.x, d.z),
-				v2(p.x, p.z)
-			);
-			return v3(r1.x, a.y, r1.y);
-		case Plane::XY_PLANE: // ignore z axis, treat as bilerp on x/y plane
-			vec2 r2 = bilerp(
-				v2(a.x, a.y),
-				v2(b.x, b.y),
-				v2(c.x, c.y),
-				v2(d.x, d.y),
-				v2(p.x, p.y)
-			);
-			return v3(r2.x, r2.y, a.z);
-	}
-}
+	vec2 c00 = v2lerp(features[c000], features[c100], fractional.x);
+	vec2 c01 = v2lerp(features[c001], features[c101], fractional.x);
+	vec2 c10 = v2lerp(features[c010], features[c110], fractional.x);
+	vec2 c11 = v2lerp(features[c011], features[c111], fractional.x);
 
-// this is fucked, i need to lerp the actual values not the coords, fuck
-vec3 trilerp(std::vector<vec3>& verts, vec3 p) {
-	vec3 top    = bilerp(verts[3], verts[7], verts[2], verts[6], p, Plane::XZ_PLANE);
-	vec3 bottom = bilerp(verts[1], verts[5], verts[0], verts[4], p, Plane::XZ_PLANE);
-	
-	vec3 left  = bilerp(verts[3], verts[2], verts[1], verts[0], p, Plane::YZ_PLANE);
-	vec3 right = bilerp(verts[7], verts[6], verts[5], verts[4], p, Plane::YZ_PLANE);
+	vec2 c0 = v2lerp(c00, c10, fractional.y);
+	vec2 c1 = v2lerp(c01, c11, fractional.y);
 
-	vec3 front = bilerp(verts[2], verts[6], verts[0], verts[4], p, Plane::XY_PLANE);
-	vec3 back  = bilerp(verts[3], verts[7], verts[1], verts[5], p, Plane::XY_PLANE);
-
-
-
-
+	return v2lerp(c0, c1, fractional.z);
 }
 
 __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
@@ -100,6 +61,15 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 
 	std::vector<float> densities(numSamples);
 	std::vector<float> colors(numSamples);
+
+	// big ass matrix thats the feature vector for all sample points
+	// we can multiply this by the density MLP matrices and get the densities for all poitns all at once
+	std::vector<float> featureMatrix;
+	// not all sample points are in the box, some will become 0 immediately. the ones that are in the box,
+	// end up in the feature matrix, so we need some wya to know which sample point corresponds to which row of the matrix
+	// pointToFeature[feature matrix row] = sample point number
+	std::vector<float> featureToSample;
+
 	for (int i = 0; i < numSamples; i++) {
 		// the middle of each interval
 		// 2 (near plane)                                                                 6 (far plane)
@@ -133,14 +103,14 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			vec3 floored = v3floor(v3scale(ndcPoint, resolutions[level]));
 			vec3 ceiled  = v3ceil( v3scale(ndcPoint, resolutions[level]));
 			std::vector<vec3> vertices = {
-				v3(floored.x, floored.y, floored.z),
-				v3(floored.x, floored.y,  ceiled.z),
-				v3(floored.x,  ceiled.y, floored.z),
-				v3(floored.x,  ceiled.y,  ceiled.z),
-				v3( ceiled.x, floored.y, floored.z),
-				v3( ceiled.x, floored.y,  ceiled.z),
-				v3( ceiled.x,  ceiled.y, floored.z),
-				v3( ceiled.x,  ceiled.y,  ceiled.z),
+				v3(floored.x, floored.y, floored.z), // c000
+				v3(floored.x, floored.y,  ceiled.z), // c001
+				v3(floored.x,  ceiled.y, floored.z), // c010
+				v3(floored.x,  ceiled.y,  ceiled.z), // c011
+				v3( ceiled.x, floored.y, floored.z), // c100
+				v3( ceiled.x, floored.y,  ceiled.z), // c101
+				v3( ceiled.x,  ceiled.y, floored.z), // c110
+				v3( ceiled.x,  ceiled.y,  ceiled.z), // c111
 			};
 
 			std::vector<vec2> temp;
@@ -161,12 +131,19 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			}
 			
 			// trilinear lerp
+			vec2 featureForSample = trilerp(ndcPoint, floored, temp);
+			features.push_back(featureForSample.x);
+			features.push_back(featureForSample.y);
 		}
 
-
-		// todo: density shit
-		// todo: color shit
+		featureMatrix.insert(featureMatrix.end(), features.begin(), features.end());
+		featureToSample.push_back(i);
 	}
+	// todo: density shit
+	// multiply big ass feature matrix by the density MLP
+
+
+	// todo: color shit
 	
 	// todo: tarnsmittence shit
 	
