@@ -10,7 +10,7 @@ typedef struct vec3 {
 	float x, y, z;
 } vec3;
 
-static inline vec3 v3(float x, float y, float z) { vec3 r = {x, y, z}; return r; }
+static inline vec3 v3(float x, float y, float z) { return {x, y, z}; }
 static inline vec3 v3add(vec3 a, vec3 b) { return v3(a.x+b.x, a.y+b.y, a.z+b.z); }
 static inline vec3 v3sub(vec3 a, vec3 b) { return v3(a.x-b.x, a.y-b.y, a.z-b.z); }
 static inline vec3 v3scale(vec3 a, float s) { return v3(a.x*s, a.y*s, a.z*s); }
@@ -22,7 +22,7 @@ static inline vec3 v3cross(vec3 a, vec3 b) {
 typedef struct vec2 {
 	float x, y;
 } vec2;
-static inline vec2 v2(float x, float y) { vec3 r = {x, y}; return r; }
+static inline vec2 v2(float x, float y) { return {x, y}; }
 static inline vec3 v3translate(vec3 a, float s) { return v3(a.x+s, a.y+s, a.z+s); }
 static inline vec3 v3floor(vec3 a) { return v3(floor(a.x), floor(a.y), floor(a.z)); }
 static inline vec3 v3ceil(vec3 a) { return v3translate(v3floor(a), 1.0f) ; }
@@ -34,8 +34,10 @@ typedef struct {
 
 	uint64_t lookupTable;
 
-	uint64_t colorLayerWeightsAddr[3];
+	// uint64_t colorLayerWeightsAddr[3];
 	// uint64_t colorLayerBiasAddr[3];
+	uint64_t densityMLPWeightsAddr[2];
+	uint64_t densityMLPBiasAddr[2];
 } kernel_arg_t;
 
 #endif

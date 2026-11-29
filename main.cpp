@@ -136,13 +136,13 @@ int main(int argc, char** argv) {
 	// color_MLP.4.weight (3, 64)
 	// color_MLP.4.bias (3,)
 	
-	std::vector<std::vector<float>> colorMLPWeights(3);
-	colorMLPWeights[0].resize(64 * 43);
-	colorMLPWeights[1].resize(64 * 64);
-	colorMLPWeights[2].resize(3 * 64);
-	readFromFile("./ngp/weights/color_MLP.0.weight.bin", reinterpret_cast<char*>(colorMLPWeights[0].data()), (64 * 43) * sizeof(float));
-	readFromFile("./ngp/weights/color_MLP.2.weight.bin", reinterpret_cast<char*>(colorMLPWeights[1].data()), (64 * 64) * sizeof(float));
-	readFromFile("./ngp/weights/color_MLP.4.weight.bin", reinterpret_cast<char*>(colorMLPWeights[2].data()), ( 3 * 64) * sizeof(float));
+	// std::vector<std::vector<float>> colorMLPWeights(3);
+	// colorMLPWeights[0].resize(64 * 43);
+	// colorMLPWeights[1].resize(64 * 64);
+	// colorMLPWeights[2].resize(3 * 64);
+	// readFromFile("./ngp/weights/color_MLP.0.weight.bin", reinterpret_cast<char*>(colorMLPWeights[0].data()), (64 * 43) * sizeof(float));
+	// readFromFile("./ngp/weights/color_MLP.2.weight.bin", reinterpret_cast<char*>(colorMLPWeights[1].data()), (64 * 64) * sizeof(float));
+	// readFromFile("./ngp/weights/color_MLP.4.weight.bin", reinterpret_cast<char*>(colorMLPWeights[2].data()), ( 3 * 64) * sizeof(float));
 	
 	// std::vector<std::vector<float>> colorMLPBias(3);
 	// colorMLPBias[0].resize(64);
@@ -153,17 +153,17 @@ int main(int argc, char** argv) {
 	// readFromFile("./ngp/weights/color_MLP.4.bias.bin", reinterpret_cast<char*>(colorMLPBias[2].data()), ( 3) * sizeof(float));
 	
 	
-	// std::vector<std::vector<float>> densityMLPWeights(2);
-	// densityMLPWeights[0].resize(64 * 32);
-	// densityMLPWeights[1].resize(16 * 64);
-	// readFromFile("./ngp/weights/density_MLP.0.weight.bin", reinterpret_cast<char*>(densityMLPWeights[0].data()), (64 * 32) * sizeof(float));
-	// readFromFile("./ngp/weights/density_MLP.2.weight.bin", reinterpret_cast<char*>(densityMLPWeights[1].data()), (16 * 64) * sizeof(float));
+	std::vector<std::vector<float>> densityMLPWeights(2);
+	densityMLPWeights[0].resize(64 * 32);
+	densityMLPWeights[1].resize(16 * 64);
+	readFromFile("./ngp/weights/density_MLP.0.weight.bin", reinterpret_cast<char*>(densityMLPWeights[0].data()), (64 * 32) * sizeof(float));
+	readFromFile("./ngp/weights/density_MLP.2.weight.bin", reinterpret_cast<char*>(densityMLPWeights[1].data()), (16 * 64) * sizeof(float));
 	
-	// std::vector<std::vector<float>> densityMLPBias(3);
-	// densityMLPBias[0].resize(64);
-	// densityMLPBias[1].resize(16);
-	// readFromFile("./ngp/weights/density_MLP.0.bias.bin", reinterpret_cast<char*>(densityMLPBias[0].data()), (64) * sizeof(float));
-	// readFromFile("./ngp/weights/density_MLP.2.bias.bin", reinterpret_cast<char*>(densityMLPBias[1].data()), (16) * sizeof(float));
+	std::vector<std::vector<float>> densityMLPBias(3);
+	densityMLPBias[0].resize(64);
+	densityMLPBias[1].resize(16);
+	readFromFile("./ngp/weights/density_MLP.0.bias.bin", reinterpret_cast<char*>(densityMLPBias[0].data()), (64) * sizeof(float));
+	readFromFile("./ngp/weights/density_MLP.2.bias.bin", reinterpret_cast<char*>(densityMLPBias[1].data()), (16) * sizeof(float));
 	
 	// combine all 16 lookup tables into one big ass vector for simplicity
 	std::vector<float> lookupTables;
@@ -205,13 +205,21 @@ int main(int argc, char** argv) {
 	vx_buffer_h rayBuffer = nullptr;
 	CHECK(vx_buffer_create(device, rayBufferSize, VX_MEM_READ_WRITE, &rayBuffer));
 
-	vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
-	for (int i = 0; i < colorMLPWeights.size(); i++) {
-		CHECK(vx_buffer_create(device, colorMLPWeights[i].size() * sizeof(float), VX_MEM_READ, &colorMLPWeightBuffers[i]));
-	}
-
 	vx_buffer_h lookupTableBuffer = nullptr;
 	CHECK(vx_buffer_create(device, lookupTables.size() * sizeof(float), VX_MEM_READ, &lookupTableBuffer));
+
+	vx_buffer_h densityMLPWeightBuffers[2] = {nullptr};
+	vx_buffer_h densityMLPBiasBuffers[2] = {nullptr};
+	for (int i = 0; i < densityMLPWeights.size(); i++) {
+		CHECK(vx_buffer_create(device, densityMLPWeights[i].size() * sizeof(float), VX_MEM_READ, &densityMLPWeightBuffers[i]));
+		CHECK(vx_buffer_create(device, densityMLPBias[i].size() * sizeof(float), VX_MEM_READ, &densityMLPBiasBuffers[i]));
+	}
+
+	// vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
+	// for (int i = 0; i < colorMLPWeights.size(); i++) {
+	// 	CHECK(vx_buffer_create(device, colorMLPWeights[i].size() * sizeof(float), VX_MEM_READ, &colorMLPWeightBuffers[i]));
+	// }
+
 	
 
     vx_module_h module_ = nullptr;
@@ -223,12 +231,18 @@ int main(int argc, char** argv) {
 	kernelArgs.numRays = numRays;
 	std::copy(camOrigin.begin(), camOrigin.end(), kernelArgs.camOrigin);
 	CHECK(vx_buffer_address(rayBuffer, &kernelArgs.rayBuffer));
-	for (int i = 0; i < colorMLPWeights.size(); i++) {
-		CHECK(vx_buffer_address(colorMLPWeightBuffers[i], &kernelArgs.colorLayerWeightsAddr[i]));
-	}
 	CHECK(vx_buffer_address(lookupTableBuffer, &kernelArgs.lookupTable));
+	for (int i = 0; i < densityMLPWeights.size(); i++) {
+		CHECK(vx_buffer_address(densityMLPWeightBuffers[i], &kernelArgs.densityMLPWeightsAddr[i]));
+		CHECK(vx_buffer_address(densityMLPBiasBuffers[i], &kernelArgs.densityMLPBiasAddr[i]));
+	}
 
 	CHECK(vx_enqueue_write(q, rayBuffer, 0, rays.data(), rayBufferSize, 0, nullptr, nullptr));
+	CHECK(vx_enqueue_write(q, lookupTableBuffer, 0, lookupTables.data(), lookupTables.size() * sizeof(float), 0, nullptr, nullptr));
+	for (int i = 0; i < densityMLPWeights.size(); i++) {
+		CHECK(vx_enqueue_write(q, densityMLPWeightBuffers[i], 0, densityMLPWeights[i].data(), densityMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));
+		CHECK(vx_enqueue_write(q, densityMLPBiasBuffers[i],   0, densityMLPBias[i].data(),    densityMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
+	}
 
     uint32_t grid[1], block[1];
     CHECK(vx_device_max_occupancy_grid(device, 1, &numRays, grid, block));

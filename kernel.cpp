@@ -1,5 +1,6 @@
 #include <vx_spawn2.h>
 #include <vector>
+#include <math.h>
 #include "common.h"
 
 std::vector<int> resolutions = {16, 22, 30, 42, 58, 80, 111, 153, 212, 294, 406, 561, 776, 1072, 1482, 2048};
@@ -22,6 +23,7 @@ inline vec2 v2lerp(vec2 a, vec2 b, float t) {
 	return {lerp(a.x, b.x, t), lerp(a.y, b.y, t)};
 }
 
+
 // adapted from https://en.wikipedia.org/wiki/Trilinear_interpolation#Formulation
 vec2 trilerp(const vec3& p, const vec3& floorP, const std::vector<vec2>& features) {
 	vec3 fractional = v3sub(p, floorP);
@@ -38,11 +40,12 @@ vec2 trilerp(const vec3& p, const vec3& floorP, const std::vector<vec2>& feature
 }
 
 __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
-	// auto src0_ptr = reinterpret_cast<TYPE*>(arg->src0_addr);
-	// auto src1_ptr = reinterpret_cast<TYPE*>(arg->src1_addr);
-	// auto dst_ptr  = reinterpret_cast<TYPE*>(arg->dst_addr);
-	float* rayBufferPtr = reinterpret_cast<float*>(arg->rayBuffer);
-	float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
+	const float* rayBufferPtr = reinterpret_cast<float*>(arg->rayBuffer);
+	const float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
+	const float* densityW0 = reinterpret_cast<float*>(arg->densityMLPWeightsAddr[0]);
+	const float* densityB0 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[0]);
+	const float* densityW1 = reinterpret_cast<float*>(arg->densityMLPWeightsAddr[1]);
+	const float* densityB1 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[1]);
 	
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= arg->numRays) return;
@@ -62,13 +65,13 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	std::vector<float> densities(numSamples);
 	std::vector<float> colors(numSamples);
 
-	// big ass matrix thats the feature vector for all sample points
-	// we can multiply this by the density MLP matrices and get the densities for all poitns all at once
-	std::vector<float> featureMatrix;
-	// not all sample points are in the box, some will become 0 immediately. the ones that are in the box,
-	// end up in the feature matrix, so we need some wya to know which sample point corresponds to which row of the matrix
-	// pointToFeature[feature matrix row] = sample point number
-	std::vector<float> featureToSample;
+	// // big ass matrix thats the feature vector for all sample points
+	// // we can multiply this by the density MLP matrices and get the densities for all poitns all at once
+	// std::vector<float> featureMatrix;
+	// // not all sample points are in the box, some will become 0 immediately. the ones that are in the box,
+	// // end up in the feature matrix, so we need some wya to know which sample point corresponds to which row of the matrix
+	// // pointToFeature[feature matrix row] = sample point number
+	// std::vector<int> featureToSample;
 
 	for (int i = 0; i < numSamples; i++) {
 		// the middle of each interval
@@ -136,12 +139,52 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			features.push_back(featureForSample.y);
 		}
 
-		featureMatrix.insert(featureMatrix.end(), features.begin(), features.end());
-		featureToSample.push_back(i);
+		// pass the feature vector through the density mlp
+		// density layer 1 and 2
+		float densityH0[64];
+		for (uint32_t o = 0; o < 64; o++) {
+			float acc = densityB0[o];
+			for (uint32_t i = 0; i < 32; i++) {
+				acc += features[i] * densityW0[o * 32 + i];
+			}
+			densityH0[o] = std::max(acc, 0.0f);
+		}
+		
+		// density layer 2
+		std::vector<float> densityOut(16);
+		for (uint32_t o = 0; o < 16; o++) {
+			float acc = densityB1[o];
+			for (uint32_t i = 0; i < 64; i++) {
+				acc += densityH0[i] * densityW1[o * 64 + i];
+			}
+			densityOut[o] = acc;
+		}
+
+		// combine the density vector and positional encoding bullshit
+		std::vector<float> colorMLPInput(43);
+		colorMLPInput.insert(colorMLPInput.begin(), densityOut.begin(), densityOut.end());
+		colorMLPInput.push_back(direction.x);
+		colorMLPInput.push_back(direction.y);
+		colorMLPInput.push_back(direction.z);
+		for (int i = 0; i < 4; i++) {
+			float exp = std::pow(2, i);
+			colorMLPInput.push_back(std::sin(exp * direction.x));
+			colorMLPInput.push_back(std::sin(exp * direction.y));
+			colorMLPInput.push_back(std::sin(exp * direction.z));
+
+			colorMLPInput.push_back(std::cos(exp * direction.x));
+			colorMLPInput.push_back(std::cos(exp * direction.y));
+			colorMLPInput.push_back(std::cos(exp * direction.z));
+		}
+
+
+				
 	}
 	// todo: density shit
 	// multiply big ass feature matrix by the density MLP
 
+
+	
 
 	// todo: color shit
 	
