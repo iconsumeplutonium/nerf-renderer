@@ -92,11 +92,31 @@ int main(int argc, char** argv) {
 	testingData.read(reinterpret_cast<char*>(camOrigin.data()), sizeof(float) * 3);
 
 	std::vector<float> rays;
-	rays.resize(NUM_ROWS * 3);
-	// read 3 floats for the ray dir, then skip 6 (which is the rgb and the next camera pos [todo: actually read and stoer that shit])
-	for (int i = 0; i < NUM_ROWS; i++) {
-		testingData.read(reinterpret_cast<char*>(rays.data() + i*3), sizeof(float) * 3);
-		testingData.ignore(6 * sizeof(float));
+	// rays.resize(NUM_ROWS * 3);
+	// rays.resize(1024 * 3);
+	// // read 3 floats for the ray dir, then skip 6 (which is the rgb and the next camera pos [todo: actually read and stoer that shit])
+	// for (int i = 0; i < 1024; i++) {
+	// 	testingData.read(reinterpret_cast<char*>(rays.data() + i*3), sizeof(float) * 3);
+	// 	testingData.ignore(6 * sizeof(float));
+	// }
+
+	const int PATCH = 32;
+	const int x0 = (WIDTH  - PATCH) / 2;   // 384
+	const int y0 = (HEIGHT - PATCH) / 2;   // 384
+	const int numRaysToRender = PATCH * PATCH;
+
+	// bytes consumed before the first pixel record (the camOrigin read, if it comes from this same stream)
+	const std::streamoff headerBytes = testingData.tellg();   // call this right after reading camOrigin
+
+	rays.resize(numRaysToRender * 3);
+	for (int py = 0; py < PATCH; py++) {
+		for (int px = 0; px < PATCH; px++) {
+			std::streamoff pixel  = (std::streamoff)(y0 + py) * WIDTH + (x0 + px);
+			std::streamoff offset = headerBytes + pixel * FLOATS_PER_ROW * sizeof(float);
+
+			testingData.seekg(offset, std::ios::beg);
+			testingData.read(reinterpret_cast<char*>(rays.data() + (py * PATCH + px) * 3), sizeof(float) * 3);
+		}
 	}
 
 	testingData.close();
@@ -272,6 +292,7 @@ int main(int argc, char** argv) {
     vx_event_h launch_ev = nullptr;
 	vx_event_h read_ev = nullptr;
 	std::vector<float> outputBuf(rays.size());
+	std::cout << "launching kernel" << std::endl;
     CHECK(vx_enqueue_launch(q, &launchInfo, 0, nullptr, &launch_ev));
     CHECK(vx_enqueue_read(q, outputBuf.data(), outputBuffer, 0, rays.size() * sizeof(float), 1, &launch_ev, &read_ev));
     CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
