@@ -4,6 +4,7 @@
 #ifndef TYPE
 #define TYPE float
 #endif
+#include <cmath>
 
 // borrowed from the rt_raycast test's common.h
 typedef struct vec3 {
@@ -24,7 +25,7 @@ typedef struct vec2 {
 } vec2;
 static inline vec2 v2(float x, float y) { return {x, y}; }
 static inline vec3 v3translate(vec3 a, float s) { return v3(a.x+s, a.y+s, a.z+s); }
-static inline vec3 v3floor(vec3 a) { return v3(floor(a.x), floor(a.y), floor(a.z)); }
+static inline vec3 v3floor(vec3 a) { return v3(std::floor(a.x), std::floor(a.y), std::floor(a.z)); }
 static inline vec3 v3ceil(vec3 a) { return v3translate(v3floor(a), 1.0f) ; }
 
 typedef struct {
@@ -34,10 +35,13 @@ typedef struct {
 
 	uint64_t lookupTable;
 
-	// uint64_t colorLayerWeightsAddr[3];
-	// uint64_t colorLayerBiasAddr[3];
 	uint64_t densityMLPWeightsAddr[2];
 	uint64_t densityMLPBiasAddr[2];
+
+	uint64_t colorMLPWeightsAddr[3];
+	uint64_t colorMLPBiasAddr[3];
+
+	uint64_t colorOut;
 } kernel_arg_t;
 
 #endif

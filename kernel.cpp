@@ -15,8 +15,7 @@ std::vector<int> resolutions = {16, 22, 30, 42, 58, 80, 111, 153, 212, 294, 406,
 #define c111 7
 
 inline float lerp(float a, float b, float p) {
-	float t = (a - p) / (b - a);
-	return (1.0f - t) * a + t * b; 
+	return (1.0f - p) * a + p * b; 
 }
 
 inline vec2 v2lerp(vec2 a, vec2 b, float t) {
@@ -41,11 +40,18 @@ vec2 trilerp(const vec3& p, const vec3& floorP, const std::vector<vec2>& feature
 
 __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	const float* rayBufferPtr = reinterpret_cast<float*>(arg->rayBuffer);
-	const float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
+	float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
 	const float* densityW0 = reinterpret_cast<float*>(arg->densityMLPWeightsAddr[0]);
 	const float* densityB0 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[0]);
 	const float* densityW1 = reinterpret_cast<float*>(arg->densityMLPWeightsAddr[1]);
 	const float* densityB1 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[1]);
+
+	const float* colorW0 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[0]);
+	const float* colorB0 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[0]);
+	const float* colorW1 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[1]);
+	const float* colorB1 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[1]);
+	const float* colorW2 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[2]);
+	const float* colorB2 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[2]);
 	
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= arg->numRays) return;
@@ -62,16 +68,11 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	const int numSamples = 192;
 	const float step = (far - near) / (float) numSamples;
 
-	std::vector<float> densities(numSamples);
-	std::vector<float> colors(numSamples);
+	// std::vector<float> densities(numSamples);
+	// std::vector<float> colors(numSamples);
 
-	// // big ass matrix thats the feature vector for all sample points
-	// // we can multiply this by the density MLP matrices and get the densities for all poitns all at once
-	// std::vector<float> featureMatrix;
-	// // not all sample points are in the box, some will become 0 immediately. the ones that are in the box,
-	// // end up in the feature matrix, so we need some wya to know which sample point corresponds to which row of the matrix
-	// // pointToFeature[feature matrix row] = sample point number
-	// std::vector<int> featureToSample;
+	float accumulatedTransmittance = 1.0f;
+	vec3 color = v3(0.0f, 0.0f, 0.0f);
 
 	for (int i = 0; i < numSamples; i++) {
 		// the middle of each interval
@@ -88,20 +89,17 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 
 		// check if it sin the box
 		vec3 scaledPoint = v3scale(sample, 1.0f/3.0f);
-		if (scaledPoint.x < -0.5 || scaledPoint.y < -0.5 || scaledPoint.z < -0.5 || scaledPoint.x > 0.5 || scaledPoint.y > 0.5 || scaledPoint.z > 0.5) {
-			densities[i] = 0.0f; // todo: this should probably not be a float
-			colors[i] = 0.0f;
+		if (scaledPoint.x < -0.5f || scaledPoint.y < -0.5f || scaledPoint.z < -0.5f || scaledPoint.x > 0.5f || scaledPoint.y > 0.5f || scaledPoint.z > 0.5f) {
+			// densities[i] = 0.0f; // todo: this should probably not be a float
+			// colors[i] = 0.0f;
 			continue;
 		}
 
 		// add 0.5 so the point is in [0, 1] on all axes
 		vec3 ndcPoint = v3translate(scaledPoint, 0.5f);
-
-		// todo: hash table shit
 		
 		std::vector<float> features;
 		features.reserve(32);
-
 		for (int level = 0; level < 16; level++) {
 			vec3 floored = v3floor(v3scale(ndcPoint, resolutions[level]));
 			vec3 ceiled  = v3ceil( v3scale(ndcPoint, resolutions[level]));
@@ -177,21 +175,46 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			colorMLPInput.push_back(std::cos(exp * direction.z));
 		}
 
+		// pass it inot the color mlp
+		float colorH0[64];
+		for (uint32_t o = 0; o < 64; o++) {
+			float acc = colorB0[o];
+			for (uint32_t i = 0; i < 43; i++) {
+				acc += colorMLPInput[i] * colorW0[o * 43 + i];
+			}
+			colorH0[o] = acc > 0.0f ? acc : 0.0f;
+		}
 
-				
+		float colorH1[64];
+		for (uint32_t o = 0; o < 64; o++) {
+			float acc = colorB1[o];
+			for (uint32_t i = 0; i < 64; i++) {
+				acc += colorH0[i] * colorW1[o * 64 + i];
+			}
+			colorH1[o] = acc > 0.0f ? acc : 0.0f;
+		}
+
+		float rgb[3];
+		for (uint32_t o = 0; o < 3; o++) {
+			float acc = colorB2[o];
+			for (uint32_t i = 0; i < 64; i++) {
+				acc += colorH1[i] * colorW2[o * 64 + i];
+			}
+			rgb[o] = 1.0f / (1.0f + expf(-acc));
+		}
+		vec3 predictedColor = v3(rgb[0], rgb[1], rgb[2]);
+
+		// the actual density is in 0, 1-15 are other bullshit numbers it learns about the scene
+		// its the ln of the density
+		float density = exp(densityOut[0]);
+		float alpha = 1.0f - exp(-density * step);
+		float weight = accumulatedTransmittance * alpha;
+		accumulatedTransmittance *= (1.0f - alpha);
+		color = v3add(color, v3scale(predictedColor, weight));
+
+		if (accumulatedTransmittance < 10e-4) break;
 	}
-	// todo: density shit
-	// multiply big ass feature matrix by the density MLP
-
-
 	
-
-	// todo: color shit
-	
-	// todo: tarnsmittence shit
-	
-
-	// rayBufferPtr[idx * 3]     = arg->camOrigin[0];//rayBufferPtr[idx * 3] * -1.0f;
-	// rayBufferPtr[idx * 3 + 1] = arg->camOrigin[1];//rayBufferPtr[idx * 3 + 1] * -1.0f;
-	// rayBufferPtr[idx * 3 + 2] = arg->camOrigin[2];//rayBufferPtr[idx * 3 + 2] * -1.0f;
+	vec3 backgroundBullshit = v3(accumulatedTransmittance, accumulatedTransmittance, accumulatedTransmittance);
+	color = v3add(color, backgroundBullshit);
 }
