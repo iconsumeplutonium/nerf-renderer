@@ -121,9 +121,9 @@ int main(int argc, char** argv) {
 			testingData.read(reinterpret_cast<char*>(rays.data() + (py * PATCH + px) * 3), sizeof(float) * 3);
 		}
 	}
-
 	testingData.close();
 	std::cout << rays.size() << std::endl;
+	const uint32_t numRays = rays.size() / 3;
 	
 	// lookup_tables.0 (524288, 2)
 	// lookup_tables.1 (524288, 2)
@@ -141,9 +141,9 @@ int main(int argc, char** argv) {
 	// lookup_tables.7 (524288, 2)
 	// lookup_tables.8 (524288, 2)
 	// lookup_tables.9 (524288, 2)
-	// density_MLP.0.weight (64, 32)
+	// density_MLP.0.weight (64, 32)  8x32 32x64 = 8x64
 	// density_MLP.0.bias (64,)
-	// density_MLP.2.weight (16, 64)
+	// density_MLP.2.weight (16, 64)   8x64 64x16 8x16
 	// density_MLP.2.bias (16,)
 	// color_MLP.0.weight (64, 43)
 	// color_MLP.0.bias (64,)
@@ -152,6 +152,7 @@ int main(int argc, char** argv) {
 	// color_MLP.4.weight (3, 64)
 	// color_MLP.4.bias (3,)
 	
+	#pragma region read from file
 	std::vector<std::vector<uint16_t>> densityMLPWeights(2);
 	densityMLPWeights[0] = readFp16FromFile("./ngp/weights/density_MLP.0.weight.bin", 64 * 32);
 	densityMLPWeights[1] = readFp16FromFile("./ngp/weights/density_MLP.2.weight.bin", 16 * 64);
@@ -191,86 +192,94 @@ int main(int argc, char** argv) {
 
 	}
 	std::cout << lookupTables.size() << std::endl;
-
+	#pragma endregion
 	
-	const uint32_t numRays = rays.size() / 3;
-	const uint64_t rayBufferSize = rays.size() * sizeof(float);
-
 	// need 8 threads per block because something to do with the fact that the tensor's mxn nxk is 8x8 and 8x16 or something idk
 	uint32_t numBlocks = (numRays + 7) / 8;
 	uint32_t block[1] = {8};
 	uint32_t grid[1]  = {numBlocks};
 	std::cout << grid[0] << ", " << block[0] << std::endl;
 
-
+	kernel_arg_t kernelArgs {};
+	kernelArgs.numRays = numRays;
+	std::copy(camOrigin.begin(), camOrigin.end(), kernelArgs.camOrigin);
+	
+	
     vx_device_h device = nullptr;
     CHECK(vx_device_open(0, &device));
-
-    vx_queue_info_t qInfo = { sizeof(qInfo), nullptr, VX_QUEUE_PRIORITY_NORMAL, 0 };
+	
     vx_queue_h q = nullptr;
+    vx_queue_info_t qInfo = { sizeof(qInfo), nullptr, VX_QUEUE_PRIORITY_NORMAL, 0 };
     CHECK(vx_queue_create(device, &qInfo, &q));
-
-	// set up all the buffers and shit
+	
+	
+	
+	#pragma region set up all the buffers and shit
 	vx_buffer_h rayBuffer = nullptr;
-	CHECK(vx_buffer_create(device, rayBufferSize, VX_MEM_READ, &rayBuffer));
-
+	CHECK(vx_buffer_create(device, rays.size() * sizeof(float), VX_MEM_READ, &rayBuffer));
+	CHECK(vx_buffer_address(rayBuffer, &kernelArgs.rayBuffer));
+	CHECK(vx_enqueue_write(q, rayBuffer, 0, rays.data(), rays.size() * sizeof(float), 0, nullptr, nullptr));
+	
+	
 	vx_buffer_h lookupTableBuffer = nullptr;
 	CHECK(vx_buffer_create(device, lookupTables.size() * sizeof(float), VX_MEM_READ, &lookupTableBuffer));
+	CHECK(vx_buffer_address(lookupTableBuffer, &kernelArgs.lookupTable));
+	CHECK(vx_enqueue_write(q, lookupTableBuffer, 0, lookupTables.data(), lookupTables.size() * sizeof(float), 0, nullptr, nullptr));
+	
 
 	vx_buffer_h densityMLPWeightBuffers[2] = {nullptr};
 	vx_buffer_h densityMLPBiasBuffers[2] = {nullptr};
 	for (int i = 0; i < densityMLPWeights.size(); i++) {
 		CHECK(vx_buffer_create(device, densityMLPWeights[i].size() * sizeof(uint16_t), VX_MEM_READ, &densityMLPWeightBuffers[i]));
+		CHECK(vx_buffer_address(densityMLPWeightBuffers[i], &kernelArgs.densityMLPWeightsAddr[i]));
+		CHECK(vx_enqueue_write(q, densityMLPWeightBuffers[i], 0, densityMLPWeights[i].data(), densityMLPWeights[i].size() * sizeof(uint16_t), 0, nullptr, nullptr));
+
 		CHECK(vx_buffer_create(device, densityMLPBias[i].size() * sizeof(float), VX_MEM_READ, &densityMLPBiasBuffers[i]));
+		CHECK(vx_buffer_address(densityMLPBiasBuffers[i], &kernelArgs.densityMLPBiasAddr[i]));
+		CHECK(vx_enqueue_write(q, densityMLPBiasBuffers[i],   0, densityMLPBias[i].data(),    densityMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
 	}
 	
 	vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
 	vx_buffer_h colorMLPBiasBuffers[3] = {nullptr};
 	for (int i = 0; i < colorMLPWeights.size(); i++) {
 		CHECK(vx_buffer_create(device, colorMLPWeights[i].size() * sizeof(float), VX_MEM_READ, &colorMLPWeightBuffers[i]));
+		CHECK(vx_buffer_address(colorMLPWeightBuffers[i], &kernelArgs.colorMLPWeightsAddr[i]));
+		CHECK(vx_enqueue_write(q, colorMLPWeightBuffers[i], 0, colorMLPWeights[i].data(), colorMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));
+
 		CHECK(vx_buffer_create(device, colorMLPBias[i].size() * sizeof(float), VX_MEM_READ, &colorMLPBiasBuffers[i]));
+		CHECK(vx_buffer_address(colorMLPBiasBuffers[i], &kernelArgs.colorMLPBiasAddr[i]));
+		CHECK(vx_enqueue_write(q, colorMLPBiasBuffers[i],   0, colorMLPBias[i].data(),    colorMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
 	}
 
 	vx_buffer_h outputBuffer = nullptr;
 	CHECK(vx_buffer_create(device, rays.size() * sizeof(float), VX_MEM_READ_WRITE, &outputBuffer));
+	CHECK(vx_buffer_address(outputBuffer, &kernelArgs.colorOut));
 
 	vx_buffer_h densityInputScratch = nullptr;
 	CHECK(vx_buffer_create(device, grid[0] * 8 * 32 * sizeof(uint16_t), VX_MEM_READ_WRITE, &densityInputScratch));
+	CHECK(vx_buffer_address(densityInputScratch, &kernelArgs.densityInputScratch));
+	
 	vx_buffer_h densityL1Output = nullptr;
 	CHECK(vx_buffer_create(device, grid[0] * 8 * 64 * sizeof(uint32_t), VX_MEM_READ_WRITE, &densityL1Output));
+	CHECK(vx_buffer_address(densityL1Output, &kernelArgs.densityL1Output));
+	
+	vx_buffer_h densityL2InputScratch = nullptr;
+	CHECK(vx_buffer_create(device, grid[0] * 8 * 64 * sizeof(uint16_t), VX_MEM_READ_WRITE, &densityL2InputScratch));
+	CHECK(vx_buffer_address(densityL2InputScratch, &kernelArgs.densityL2InputScratch));
 
-    vx_module_h module_ = nullptr;
+	vx_buffer_h densityL2Output = nullptr;
+	CHECK(vx_buffer_create(device, grid[0] * 8 * 16 * sizeof(uint32_t), VX_MEM_READ_WRITE, &densityL2Output));
+	CHECK(vx_buffer_address(densityL2Output, &kernelArgs.densityL2Output));
+	#pragma endregion 
+
+
+
+
+	vx_module_h module_ = nullptr;
     vx_kernel_h kernel = nullptr;
     CHECK(vx_module_load_file(device, kernel_file, &module_));
     CHECK(vx_module_get_kernel(module_, "main", &kernel));
 
-	kernel_arg_t kernelArgs {};
-	kernelArgs.numRays = numRays;
-	std::copy(camOrigin.begin(), camOrigin.end(), kernelArgs.camOrigin);
-	CHECK(vx_buffer_address(rayBuffer, &kernelArgs.rayBuffer));
-	CHECK(vx_buffer_address(lookupTableBuffer, &kernelArgs.lookupTable));
-	for (int i = 0; i < densityMLPWeights.size(); i++) {
-		CHECK(vx_buffer_address(densityMLPWeightBuffers[i], &kernelArgs.densityMLPWeightsAddr[i]));
-		CHECK(vx_buffer_address(densityMLPBiasBuffers[i], &kernelArgs.densityMLPBiasAddr[i]));
-	}
-	for (int i = 0; i < colorMLPWeights.size(); i++) {
-		CHECK(vx_buffer_address(colorMLPWeightBuffers[i], &kernelArgs.colorMLPWeightsAddr[i]));
-		CHECK(vx_buffer_address(colorMLPBiasBuffers[i], &kernelArgs.colorMLPBiasAddr[i]));
-	}
-	CHECK(vx_buffer_address(outputBuffer, &kernelArgs.colorOut));
-	CHECK(vx_buffer_address(densityInputScratch, &kernelArgs.densityInputScratch));
-	CHECK(vx_buffer_address(densityL1Output, &kernelArgs.densityL1Output));
-
-	CHECK(vx_enqueue_write(q, rayBuffer, 0, rays.data(), rayBufferSize, 0, nullptr, nullptr));
-	CHECK(vx_enqueue_write(q, lookupTableBuffer, 0, lookupTables.data(), lookupTables.size() * sizeof(float), 0, nullptr, nullptr));
-	for (int i = 0; i < densityMLPWeights.size(); i++) {
-		CHECK(vx_enqueue_write(q, densityMLPWeightBuffers[i], 0, densityMLPWeights[i].data(), densityMLPWeights[i].size() * sizeof(uint16_t), 0, nullptr, nullptr));
-		CHECK(vx_enqueue_write(q, densityMLPBiasBuffers[i],   0, densityMLPBias[i].data(),    densityMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
-	}
-	for (int i = 0; i < colorMLPWeights.size(); i++) {
-		CHECK(vx_enqueue_write(q, colorMLPWeightBuffers[i], 0, colorMLPWeights[i].data(), colorMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));
-		CHECK(vx_enqueue_write(q, colorMLPBiasBuffers[i],   0, colorMLPBias[i].data(),    colorMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
-	}
 
 
     vx_launch_info_t launchInfo {};
@@ -288,15 +297,19 @@ int main(int argc, char** argv) {
 	std::cout << "launching kernel" << std::endl;
 	std::vector<float> densityOutput(8 * 64);
 	std::vector<uint16_t> densityInput(8 * 32); 
+	std::vector<float> densityL2Out(8 * 16);
+	vx_event_h read_ev4 = nullptr;
+
 
 
 
     CHECK(vx_enqueue_launch(q, &launchInfo, 0, nullptr, &launch_ev));
     CHECK(vx_enqueue_read(q, densityOutput.data(), densityL1Output, 0, densityOutput.size() * sizeof(float), 1, &launch_ev, &read_ev));
     CHECK(vx_enqueue_read(q, densityInput.data(), densityInputScratch, 0, densityInput.size() * sizeof(uint16_t), 1, &launch_ev, &read_ev2));
+	CHECK(vx_enqueue_read(q, densityL2Out.data(), densityL2Output, 0, densityL2Out.size() * sizeof(float), 1, &launch_ev, &read_ev4));
     CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
     CHECK(vx_event_wait_value(read_ev2, 1, VX_TIMEOUT_INFINITE));
-
+	CHECK(vx_event_wait_value(read_ev4, 1, VX_TIMEOUT_INFINITE));
 	// std::cout << "kernel finished, checking errors" << std::endl;
 	// long errors = 0;
 	// for (int i = 0; i < test.size(); i ++) {
@@ -319,28 +332,41 @@ int main(int argc, char** argv) {
 		return sign ? -v : v;
 	};
 
-	int totalBad = 0, zeroRows = 0;
+	auto roundToHalf = [&](float x) -> float {
+    uint32_t b; std::memcpy(&b, &x, sizeof(b));
+    return h2f(rv_ftoh_s(b, 0, nullptr));
+};
+
+	int totalBad = 0;
 	int badPerRow[8] = {0};
 	for (int m = 0; m < 8; m++) {
-		bool allZero = true;
-		for (int i = 0; i < 32; i++) if (densityInput[m * 32 + i] != 0) { allZero = false; break; }
-		if (allZero) zeroRows++;
-
-		for (int o = 0; o < 64; o++) {
-			double ref = 0.0;
+		// layer 0 on the CPU, then bias + ReLU + fp16 rounding
+		float hidden[64];
+		for (int j = 0; j < 64; j++) {
+			double acc = 0.0;
 			for (int i = 0; i < 32; i++) {
-				ref += (double)h2f(densityInput[m * 32 + i]) * (double)h2f(densityMLPWeights[0][o * 32 + i]);
+				acc += (double)h2f(densityInput[m * 32 + i]) * (double)h2f(densityMLPWeights[0][j * 32 + i]);
 			}
-			double got = densityOutput[m * 64 + o];
-			if (std::fabs(got - ref) > 1e-4 + 1e-2 * std::fabs(ref)) {
+			float x = (float)acc + densityMLPBias[0][j];
+			hidden[j] = roundToHalf(x > 0.0f ? x : 0.0f);
+		}
+
+		// layer 1: ref[m][o] = sum_i hidden[i] * W1[o*64 + i], no bias
+		for (int o = 0; o < 16; o++) {
+			double ref = 0.0;
+			for (int i = 0; i < 64; i++) {
+				ref += (double)hidden[i] * (double)h2f(densityMLPWeights[1][o * 64 + i]);
+			}
+			double got = densityL2Out[m * 16 + o];
+			if (std::fabs(got - ref) > 1e-3 + 2e-2 * std::fabs(ref)) {
 				badPerRow[m]++;
 				if (totalBad++ < 20)
-					std::printf("MISMATCH row %d col %d: got %f, ref %f\n", m, o, got, ref);
+					std::printf("L1 MISMATCH row %d col %d: got %f, ref %f\n", m, o, got, ref);
 			}
 		}
 	}
-	std::printf("total mismatches: %d / %d, all-zero input rows: %d\n", totalBad, 8 * 64, zeroRows);
-	for (int m = 0; m < 8; m++) std::printf("  row %d bad: %d\n", m, badPerRow[m]);	
+	std::printf("layer 1 mismatches: %d / %d\n", totalBad, 8 * 16);
+	for (int m = 0; m < 8; m++) std::printf("  row %d bad: %d\n", m, badPerRow[m]);
 
     vx_event_release(read_ev);
     vx_event_release(launch_ev);

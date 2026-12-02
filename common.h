@@ -46,6 +46,8 @@ typedef struct {
 	// scratch buffers for the tensor core bullshit
 	uint64_t densityInputScratch;
 	uint64_t densityL1Output;
+	uint64_t densityL2InputScratch;
+	uint64_t densityL2Output;
 } kernel_arg_t;
 
 #endif

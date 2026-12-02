@@ -59,6 +59,15 @@ inline vec2 trilerp(const vec3& p, const vec3& floorP, float features[][2]) {
 	return v2lerp(c0, c1, fractional.z);
 }
 
+// some bullshit to turn an fp32 float into fp16
+// needed because inputs to tensor core need to be fp16 
+static inline uint16_t fp32tofp16(float x) {
+    _Float16 h = (_Float16)x;
+    uint16_t bits;
+    __builtin_memcpy(&bits, &h, 2);
+    return bits;
+}
+
 __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	const float* rayBufferPtr = reinterpret_cast<float*>(arg->rayBuffer);
 	float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
@@ -66,7 +75,7 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 
 	const uint16_t* densityW0 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[0]);
 	const float* densityB0 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[0]);
-	const float* densityW1 = reinterpret_cast<float*>(arg->densityMLPWeightsAddr[1]);
+	const uint16_t* densityW1 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[1]);
 	const float* densityB1 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[1]);
 
 	const float* colorW0 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[0]);
@@ -78,6 +87,8 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 
 	uint16_t* densityInput = reinterpret_cast<uint16_t*>(arg->densityInputScratch) + blockIdx.x * 8 * 32;
 	float* densityL1Output = reinterpret_cast<float*>(arg->densityL1Output) + blockIdx.x * 8 * 64;
+	uint16_t* densityL2Input = reinterpret_cast<uint16_t*>(arg->densityL2InputScratch) + blockIdx.x * 8 * 64;
+	float* densityL2Output = reinterpret_cast<float*>(arg->densityL2Output) + blockIdx.x * 8 * 16;
 	
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= arg->numRays) return;
@@ -94,9 +105,6 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	const int numSamples = 192;
 	const float step = (far - near) / (float) numSamples;
 
-	// std::vector<float> densities(numSamples);
-	// std::vector<float> colors(numSamples);
-
 	float accumulatedTransmittance = 1.0f;
 	vec3 color = v3(0.0f, 0.0f, 0.0f);
 
@@ -108,7 +116,7 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 		// first sample offset    all subsequent steps are 1 full step away.
 		// by half a step
 		// -----
-		// thus, i*step gets the start of the interval, then you offset by half a step. 
+		// thus, sampleNum*step gets the start of the interval, then you offset by half a step. 
 		// then you add near, so that it starts at the near plane, and goes to the far plane
 		float t = near + (sampleNum * step + (step / 2.0f));
 		vec3 samplePoint = v3add(origin, v3scale(direction, t));
@@ -122,8 +130,6 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 		// add 0.5 so the point is in [0, 1] on all axes
 		vec3 ndcPoint = v3translate(scaledPoint, 0.5f);
 		
-		// std::vector<float> features;
-		// features.reserve(32);
 		float features[32];
 		for (int level = 0; level < 16; level++) {
 			vec3 pointInBox = v3scale(ndcPoint, resolutions[level]);  
@@ -135,12 +141,12 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			vec3 floored = v3((float)flooredx, (float)flooredy, (float)flooredz);
 			// the 8 corners are gonna be either floor(x) or ceil(x), floor(y) or ceil(y), floor(z) or ceil(z)
 			// precompute the hashes of the floor and ceil of x y and z and store them in this array
-			float temp[8][2];
 			uint32_t hashes[3][2] = {
 				{flooredx,                flooredx + 1               },
 				{flooredy * 2654435761u, (flooredy + 1) * 2654435761u},
 				{flooredz * 805459861u , (flooredz + 1) * 805459861u },
 			};
+			float temp[8][2];
 
 			// goes from 000 to 111 in binary, which represents the corners
 			// if the bit is 0, use the floor, if the bit is 1, use the ceil
@@ -169,11 +175,7 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 		// density mlp crap
 		// write the feature vector to the memory location
 		for (int i = 0; i < 32; i++) {
-			// some bullshit to ensure that features (which is fp32) gets written as fp16 in the buffer
-			_Float16 h = (_Float16)features[i];
-			uint16_t bits;
-			__builtin_memcpy(&bits, &h, 2);
-			densityInput[threadIdx.x * 32 + i] = bits;
+			densityInput[threadIdx.x * 32 + i] = fp32tofp16(features[i]);
 		}
 
 		// multiply input matrix by density layer 1
@@ -189,6 +191,33 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			}
 			ctx::store_matrix_sync(densityL1Output + n, fragC, 64);
 		}
+
+		// add bias, do relu
+		for (int i = 0; i < 64; i++) {
+			densityL2Input[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(densityL1Output[threadIdx.x * 64 + i] + densityB0[i], 0.0f));
+		}
+
+		// density layer 2
+		for (size_t n = 0; n < 16; n += ctx::tileN) {
+			ctx::fill_fragment(fragC, 0);
+			for (size_t k = 0; k < 64; k += ctx::tileK) {
+				ctx::load_matrix_sync(fragA, densityL2Input + k, 64);
+				ctx::load_matrix_sync<vt::col_major>(fragB, densityW1 + n * 64 + k, 64);
+				ctx::mma_sync(fragC, fragA, fragB, fragC);
+			}
+			ctx::store_matrix_sync(densityL2Output + n, fragC, 16);
+		}
+
+		// read it back
+		float densityOut[16];
+		for (int i = 0; i < 16; i++) {
+			densityOut[i] = densityL2Output[threadIdx.x * 16 + i] + densityB1[i];
+		}
+
+
+
+
+
 
 		// pass the feature vector through the density mlp
 		// density layer 1 and 2
