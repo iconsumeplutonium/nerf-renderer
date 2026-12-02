@@ -2,6 +2,7 @@
 #include <math.h>
 #include "common.h"
 #include <vx_tensor.h>
+#include <vx_intrinsics.h>
 
 #ifndef VX_CFG_NUM_THREADS
 #define VX_CFG_NUM_THREADS 4
@@ -63,7 +64,7 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
 	float* colorOut = reinterpret_cast<float*>(arg->colorOut);
 
-	const float* densityW0 = reinterpret_cast<float*>(arg->densityMLPWeightsAddr[0]);
+	const uint16_t* densityW0 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[0]);
 	const float* densityB0 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[0]);
 	const float* densityW1 = reinterpret_cast<float*>(arg->densityMLPWeightsAddr[1]);
 	const float* densityB1 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[1]);
@@ -76,7 +77,7 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	const float* colorB2 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[2]);
 
 	uint16_t* densityInput = reinterpret_cast<uint16_t*>(arg->densityInputScratch) + blockIdx.x * 8 * 32;
-	uint32_t* densityL1Output = reinterpret_cast<uint32_t*>(arg->densityL1Output) + blockIdx.x * 8 * 64;
+	float* densityL1Output = reinterpret_cast<float*>(arg->densityL1Output) + blockIdx.x * 8 * 64;
 	
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= arg->numRays) return;
@@ -99,7 +100,7 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	float accumulatedTransmittance = 1.0f;
 	vec3 color = v3(0.0f, 0.0f, 0.0f);
 
-	for (int sampleNum = 0; sampleNum < numSamples; sampleNum += numSamples) {
+	for (int sampleNum = numSamples / 2; sampleNum < numSamples; sampleNum += numSamples) {
 		// the middle of each interval
 		// 2 (near plane)                                                                 6 (far plane)
 		//        |----------|----------|----------|----------|----------|----------|----------|
@@ -114,9 +115,9 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 
 		// check if it sin the box
 		vec3 scaledPoint = v3scale(samplePoint, 1.0f/3.0f);
-		if (scaledPoint.x < -0.5f || scaledPoint.y < -0.5f || scaledPoint.z < -0.5f || scaledPoint.x > 0.5f || scaledPoint.y > 0.5f || scaledPoint.z > 0.5f) {
-			continue;
-		}
+		// if (scaledPoint.x < -0.5f || scaledPoint.y < -0.5f || scaledPoint.z < -0.5f || scaledPoint.x > 0.5f || scaledPoint.y > 0.5f || scaledPoint.z > 0.5f) {
+		// 	continue;
+		// }
 
 		// add 0.5 so the point is in [0, 1] on all axes
 		vec3 ndcPoint = v3translate(scaledPoint, 0.5f);
@@ -165,6 +166,8 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			features[level * 2 + 1] = featureForSample.y;
 		}
 
+		// density mlp crap
+		// write the feature vector to the memory location
 		for (int i = 0; i < 32; i++) {
 			// some bullshit to ensure that features (which is fp32) gets written as fp16 in the buffer
 			_Float16 h = (_Float16)features[i];
@@ -173,10 +176,10 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			densityInput[threadIdx.x * 32 + i] = bits;
 		}
 
+		// multiply input matrix by density layer 1
 		ctx::fragment_a   fragA;
 		ctx::fragment_b   fragB;
 		ctx::fragment_acc fragC;
-
 		for (size_t n = 0; n < 64; n += ctx::tileN) {
 			ctx::fill_fragment(fragC, 0);
 			for (size_t k = 0; k < 32; k += ctx::tileK) {
@@ -186,8 +189,6 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			}
 			ctx::store_matrix_sync(densityL1Output + n, fragC, 64);
 		}
-
-
 
 		// pass the feature vector through the density mlp
 		// density layer 1 and 2
@@ -262,9 +263,9 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 		float featSum = 0.0f;
 		for (int k = 0; k < 32; k++) featSum += features[k];
 
-		// the actual density is in 0, 1-15 are other bullshit numbers it learns about the scene
-		// its the ln of the density
-		// float density = exp(densityOut[0]);
+		// // the actual density is in 0, 1-15 are other bullshit numbers it learns about the scene
+		// // its the ln of the density
+		// // float density = exp(densityOut[0]);
 		float density = 1.0f;
 		float alpha = 1.0f - exp(-density * step);
 		float weight = accumulatedTransmittance * alpha;

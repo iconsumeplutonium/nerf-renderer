@@ -103,13 +103,13 @@ int main(int argc, char** argv) {
 	// 	testingData.ignore(6 * sizeof(float));
 	// }
 
+	// read 32 by 32 rays in the center of ht eimage
 	const int PATCH = 32;
 	const int x0 = (WIDTH  - PATCH) / 2;   // 384
 	const int y0 = (HEIGHT - PATCH) / 2;   // 384
 	const int numRaysToRender = PATCH * PATCH;
 
-	// bytes consumed before the first pixel record (the camOrigin read, if it comes from this same stream)
-	const std::streamoff headerBytes = testingData.tellg();   // call this right after reading camOrigin
+	const std::streamoff headerBytes = testingData.tellg();
 
 	rays.resize(numRaysToRender * 3);
 	for (int py = 0; py < PATCH; py++) {
@@ -124,13 +124,6 @@ int main(int argc, char** argv) {
 
 	testingData.close();
 	std::cout << rays.size() << std::endl;
-
-	// for (int i = 0; i < rays.size(); i += 3) {
-	// 	std::cout << rays[i] << ", " << rays[i+1] << ", " << rays[i+2] << std::endl;
-	// 	if (i >= 99) break;
-	// }
-
-	// return 0;
 	
 	// lookup_tables.0 (524288, 2)
 	// lookup_tables.1 (524288, 2)
@@ -199,20 +192,16 @@ int main(int argc, char** argv) {
 	}
 	std::cout << lookupTables.size() << std::endl;
 
-	// std::cout << "running" << std::endl;
-	// std::cout << densityMLPBias[0].size() << std::endl;
-	// std::cout << densityMLPBias[1].size() << std::endl;
 	
-	
-	// std::cout << "\nfinished" << std::endl;
-
 	const uint32_t numRays = rays.size() / 3;
 	const uint64_t rayBufferSize = rays.size() * sizeof(float);
 
+	// need 8 threads per block because something to do with the fact that the tensor's mxn nxk is 8x8 and 8x16 or something idk
+	uint32_t numBlocks = (numRays + 7) / 8;
+	uint32_t block[1] = {8};
+	uint32_t grid[1]  = {numBlocks};
+	std::cout << grid[0] << ", " << block[0] << std::endl;
 
-    // const uint32_t num_points = size;
-    // const uint64_t buf_size   = num_points * sizeof(TYPE);
-    // std::cout << "vecadd vortex2: n=" << num_points << " buf=" << buf_size << "B" << std::endl;
 
     vx_device_h device = nullptr;
     CHECK(vx_device_open(0, &device));
@@ -231,8 +220,8 @@ int main(int argc, char** argv) {
 	vx_buffer_h densityMLPWeightBuffers[2] = {nullptr};
 	vx_buffer_h densityMLPBiasBuffers[2] = {nullptr};
 	for (int i = 0; i < densityMLPWeights.size(); i++) {
-		CHECK(vx_buffer_create(device, densityMLPWeights[i].size() * sizeof(float), VX_MEM_READ, &densityMLPWeightBuffers[i]));
-		CHECK(vx_buffer_create(device, densityMLPBias[i].size() * sizeof(uint16_t), VX_MEM_READ, &densityMLPBiasBuffers[i]));
+		CHECK(vx_buffer_create(device, densityMLPWeights[i].size() * sizeof(uint16_t), VX_MEM_READ, &densityMLPWeightBuffers[i]));
+		CHECK(vx_buffer_create(device, densityMLPBias[i].size() * sizeof(float), VX_MEM_READ, &densityMLPBiasBuffers[i]));
 	}
 	
 	vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
@@ -246,9 +235,9 @@ int main(int argc, char** argv) {
 	CHECK(vx_buffer_create(device, rays.size() * sizeof(float), VX_MEM_READ_WRITE, &outputBuffer));
 
 	vx_buffer_h densityInputScratch = nullptr;
-	CHECK(vx_buffer_create(device, 8 * 32 * sizeof(uint16_t), VX_MEM_READ_WRITE, &densityInputScratch));
+	CHECK(vx_buffer_create(device, grid[0] * 8 * 32 * sizeof(uint16_t), VX_MEM_READ_WRITE, &densityInputScratch));
 	vx_buffer_h densityL1Output = nullptr;
-	CHECK(vx_buffer_create(device, 8 * 64 * sizeof(uint32_t), VX_MEM_READ_WRITE, &densityL1Output));
+	CHECK(vx_buffer_create(device, grid[0] * 8 * 64 * sizeof(uint32_t), VX_MEM_READ_WRITE, &densityL1Output));
 
     vx_module_h module_ = nullptr;
     vx_kernel_h kernel = nullptr;
@@ -275,17 +264,14 @@ int main(int argc, char** argv) {
 	CHECK(vx_enqueue_write(q, rayBuffer, 0, rays.data(), rayBufferSize, 0, nullptr, nullptr));
 	CHECK(vx_enqueue_write(q, lookupTableBuffer, 0, lookupTables.data(), lookupTables.size() * sizeof(float), 0, nullptr, nullptr));
 	for (int i = 0; i < densityMLPWeights.size(); i++) {
-		CHECK(vx_enqueue_write(q, densityMLPWeightBuffers[i], 0, densityMLPWeights[i].data(), densityMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));
-		CHECK(vx_enqueue_write(q, densityMLPBiasBuffers[i],   0, densityMLPBias[i].data(),    densityMLPBias[i].size() * sizeof(uint16_t),    0, nullptr, nullptr));
+		CHECK(vx_enqueue_write(q, densityMLPWeightBuffers[i], 0, densityMLPWeights[i].data(), densityMLPWeights[i].size() * sizeof(uint16_t), 0, nullptr, nullptr));
+		CHECK(vx_enqueue_write(q, densityMLPBiasBuffers[i],   0, densityMLPBias[i].data(),    densityMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
 	}
 	for (int i = 0; i < colorMLPWeights.size(); i++) {
 		CHECK(vx_enqueue_write(q, colorMLPWeightBuffers[i], 0, colorMLPWeights[i].data(), colorMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));
 		CHECK(vx_enqueue_write(q, colorMLPBiasBuffers[i],   0, colorMLPBias[i].data(),    colorMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
 	}
 
-    uint32_t grid[1], block[1];
-    CHECK(vx_device_max_occupancy_grid(device, 1, &numRays, grid, block));
-	std::cout << grid[0] << ", " << block[0] << std::endl;
 
     vx_launch_info_t launchInfo {};
 	launchInfo.struct_size = sizeof(launchInfo);
@@ -298,19 +284,63 @@ int main(int argc, char** argv) {
 
     vx_event_h launch_ev = nullptr;
 	vx_event_h read_ev = nullptr;
-	std::vector<float> outputBuf(rays.size());
+	vx_event_h read_ev2 = nullptr;
 	std::cout << "launching kernel" << std::endl;
-    CHECK(vx_enqueue_launch(q, &launchInfo, 0, nullptr, &launch_ev));
-    CHECK(vx_enqueue_read(q, outputBuf.data(), outputBuffer, 0, rays.size() * sizeof(float), 1, &launch_ev, &read_ev));
-    CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
+	std::vector<float> densityOutput(8 * 64);
+	std::vector<uint16_t> densityInput(8 * 32); 
 
-	std::cout << "kernel finished, checking errors" << std::endl;
+
+
+    CHECK(vx_enqueue_launch(q, &launchInfo, 0, nullptr, &launch_ev));
+    CHECK(vx_enqueue_read(q, densityOutput.data(), densityL1Output, 0, densityOutput.size() * sizeof(float), 1, &launch_ev, &read_ev));
+    CHECK(vx_enqueue_read(q, densityInput.data(), densityInputScratch, 0, densityInput.size() * sizeof(uint16_t), 1, &launch_ev, &read_ev2));
+    CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
+    CHECK(vx_event_wait_value(read_ev2, 1, VX_TIMEOUT_INFINITE));
+
+	// std::cout << "kernel finished, checking errors" << std::endl;
 	// long errors = 0;
-	// for (int i = 0; i < outputBuf.size(); i += 3) {
-	// 	if (outputBuf[i] != camOrigin[i % 3]) errors++;
-	// 	// std::cout << rays[i] << std::endl;;
+	// for (int i = 0; i < test.size(); i ++) {
+	// 	if (test[i] != densityMLPWeights[0][i]) errors++;
 	// }
-	// std::cout << "errors: " << errors << std::endl;
+	// for (int i = 0; i < densityInput.size(); i += 3) {
+	// 	// if (outputBuf[i] != camOrigin[i % 3]) errors++;
+	// 	std::cout << densityInput[i] << std::endl;;
+	// }
+	// std::cout << "errors: " << errors << std::endl
+
+	auto h2f = [](uint16_t h) -> float {
+		uint32_t sign = (h >> 15) & 1u;
+		uint32_t exp  = (h >> 10) & 0x1Fu;
+		uint32_t man  = h & 0x3FFu;
+		float v;
+		if (exp == 0)       v = std::ldexp((float)man, -24);
+		else if (exp == 31) v = man ? NAN : INFINITY;
+		else                v = std::ldexp((float)(man | 0x400u), (int)exp - 25);
+		return sign ? -v : v;
+	};
+
+	int totalBad = 0, zeroRows = 0;
+	int badPerRow[8] = {0};
+	for (int m = 0; m < 8; m++) {
+		bool allZero = true;
+		for (int i = 0; i < 32; i++) if (densityInput[m * 32 + i] != 0) { allZero = false; break; }
+		if (allZero) zeroRows++;
+
+		for (int o = 0; o < 64; o++) {
+			double ref = 0.0;
+			for (int i = 0; i < 32; i++) {
+				ref += (double)h2f(densityInput[m * 32 + i]) * (double)h2f(densityMLPWeights[0][o * 32 + i]);
+			}
+			double got = densityOutput[m * 64 + o];
+			if (std::fabs(got - ref) > 1e-4 + 1e-2 * std::fabs(ref)) {
+				badPerRow[m]++;
+				if (totalBad++ < 20)
+					std::printf("MISMATCH row %d col %d: got %f, ref %f\n", m, o, got, ref);
+			}
+		}
+	}
+	std::printf("total mismatches: %d / %d, all-zero input rows: %d\n", totalBad, 8 * 64, zeroRows);
+	for (int m = 0; m < 8; m++) std::printf("  row %d bad: %d\n", m, badPerRow[m]);	
 
     vx_event_release(read_ev);
     vx_event_release(launch_ev);
@@ -328,6 +358,6 @@ int main(int argc, char** argv) {
     //     std::cout << "Found " << errors << " errors!\nFAILED!" << std::endl;
     //     return 1;
     // }
-    std::cout << "PASSED!" << std::endl;
+    // std::cout << "PASSED!" << std::endl;
     return 0;
 }
