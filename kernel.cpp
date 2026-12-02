@@ -1,6 +1,22 @@
 #include <vx_spawn2.h>
 #include <math.h>
 #include "common.h"
+#include <vx_tensor.h>
+
+#ifndef VX_CFG_NUM_THREADS
+#define VX_CFG_NUM_THREADS 4
+#endif
+
+#ifndef ITYPE
+#define ITYPE fp16
+#endif
+
+#ifndef OTYPE
+#define OTYPE fp32
+#endif
+
+namespace vt = vortex::tensor;
+using ctx = vt::wmma_context<VX_CFG_NUM_THREADS, vt::ITYPE, vt::OTYPE, false, 8, 0, vt::ldst_matrix_enabled>;
 
 static constexpr uint32_t resolutions[16] = {16, 22, 30, 42, 58, 80, 111, 153, 212, 294, 406, 561, 776, 1072, 1482, 2048};
 
@@ -58,6 +74,9 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 	const float* colorB1 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[1]);
 	const float* colorW2 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[2]);
 	const float* colorB2 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[2]);
+
+	uint16_t* densityInput = reinterpret_cast<uint16_t*>(arg->densityInputScratch) + blockIdx.x * 8 * 32;
+	uint32_t* densityL1Output = reinterpret_cast<uint32_t*>(arg->densityL1Output) + blockIdx.x * 8 * 64;
 	
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= arg->numRays) return;
@@ -113,6 +132,8 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			uint32_t flooredy = (uint32_t) pointInBox.y;
 			uint32_t flooredz = (uint32_t) pointInBox.z;
 			vec3 floored = v3((float)flooredx, (float)flooredy, (float)flooredz);
+			// the 8 corners are gonna be either floor(x) or ceil(x), floor(y) or ceil(y), floor(z) or ceil(z)
+			// precompute the hashes of the floor and ceil of x y and z and store them in this array
 			float temp[8][2];
 			uint32_t hashes[3][2] = {
 				{flooredx,                flooredx + 1               },
@@ -120,11 +141,14 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 				{flooredz * 805459861u , (flooredz + 1) * 805459861u },
 			};
 
-			for (int i = 0; i < 8; i++) {
+			// goes from 000 to 111 in binary, which represents the corners
+			// if the bit is 0, use the floor, if the bit is 1, use the ceil
+			for (int i = 0; i < 8; i++) { 
 				int vertx = ((i >> 2) & 1);
 				int verty = ((i >> 1) & 1);
 				int vertz = ((i     ) & 1);
 				
+				//                       x                  y                  z     (vertxyz is either 0 or 1, or floor/ceil)   
 				uint32_t index = (hashes[0][vertx] ^ hashes[1][verty] ^ hashes[2][vertz]) & 524287u;
 	
 				// look up
@@ -140,6 +164,30 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 			features[level * 2] = featureForSample.x;
 			features[level * 2 + 1] = featureForSample.y;
 		}
+
+		for (int i = 0; i < 32; i++) {
+			// some bullshit to ensure that features (which is fp32) gets written as fp16 in the buffer
+			_Float16 h = (_Float16)features[i];
+			uint16_t bits;
+			__builtin_memcpy(&bits, &h, 2);
+			densityInput[threadIdx.x * 32 + i] = bits;
+		}
+
+		ctx::fragment_a   fragA;
+		ctx::fragment_b   fragB;
+		ctx::fragment_acc fragC;
+
+		for (size_t n = 0; n < 64; n += ctx::tileN) {
+			ctx::fill_fragment(fragC, 0);
+			for (size_t k = 0; k < 32; k += ctx::tileK) {
+				ctx::load_matrix_sync(fragA, densityInput + k, 32);
+				ctx::load_matrix_sync<vt::col_major>(fragB, densityW0 + n * 32 + k, 32);
+				ctx::mma_sync(fragC, fragA, fragB, fragC);
+			}
+			ctx::store_matrix_sync(densityL1Output + n, fragC, 64);
+		}
+
+
 
 		// pass the feature vector through the density mlp
 		// density layer 1 and 2

@@ -1,16 +1,4 @@
-// Copyright © 2019-2023
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-// http://www.apache.org/licenses/LICENSE-2.0
-
-// vecadd — vortex2.h-native regression test.
-//
-// Async pattern: uploads are fire-and-forget; the launch produces an event;
-// the dst readback gates on that event; the host waits once at the end.
-// The per-queue worker serializes ops in FIFO order, so no inter-step host sync is needed.
-
+#include <rvfloats.h>
 #include <vortex2.h>
 #include "common.h"
 
@@ -21,7 +9,8 @@
 #include <iostream>
 #include <unistd.h>
 #include <vector>
-
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 
 #define CHECK(expr) do { \
@@ -56,6 +45,20 @@ bool float_eq(float a, float b) {
     return std::abs(fa.i - fb.i) <= 6;
 }
 } // namespace
+
+std::vector<uint16_t> readFp16FromFile(const std::string& fileName, size_t count) {
+    std::ifstream file(fileName, std::ios::binary);
+    std::vector<float> raw(count);
+    file.read(reinterpret_cast<char*>(raw.data()), count * sizeof(float));
+
+    std::vector<uint16_t> out(count);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t bits;
+        std::memcpy(&bits, &raw[i], sizeof(bits));
+        out[i] = rv_ftoh_s(bits, 0, nullptr);
+    }
+    return out;
+}
 
 void readFromFile(std::string fileName, char* destination, std::streamsize amountToRead) {
 	std::ifstream file(fileName, std::ios::binary);
@@ -156,11 +159,9 @@ int main(int argc, char** argv) {
 	// color_MLP.4.weight (3, 64)
 	// color_MLP.4.bias (3,)
 	
-	std::vector<std::vector<float>> densityMLPWeights(2);
-	densityMLPWeights[0].resize(64 * 32);
-	densityMLPWeights[1].resize(16 * 64);
-	readFromFile("./ngp/weights/density_MLP.0.weight.bin", reinterpret_cast<char*>(densityMLPWeights[0].data()), (64 * 32) * sizeof(float));
-	readFromFile("./ngp/weights/density_MLP.2.weight.bin", reinterpret_cast<char*>(densityMLPWeights[1].data()), (16 * 64) * sizeof(float));
+	std::vector<std::vector<uint16_t>> densityMLPWeights(2);
+	densityMLPWeights[0] = readFp16FromFile("./ngp/weights/density_MLP.0.weight.bin", 64 * 32);
+	densityMLPWeights[1] = readFp16FromFile("./ngp/weights/density_MLP.2.weight.bin", 16 * 64);
 	
 	std::vector<std::vector<float>> densityMLPBias(3);
 	densityMLPBias[0].resize(64);
@@ -231,7 +232,7 @@ int main(int argc, char** argv) {
 	vx_buffer_h densityMLPBiasBuffers[2] = {nullptr};
 	for (int i = 0; i < densityMLPWeights.size(); i++) {
 		CHECK(vx_buffer_create(device, densityMLPWeights[i].size() * sizeof(float), VX_MEM_READ, &densityMLPWeightBuffers[i]));
-		CHECK(vx_buffer_create(device, densityMLPBias[i].size() * sizeof(float), VX_MEM_READ, &densityMLPBiasBuffers[i]));
+		CHECK(vx_buffer_create(device, densityMLPBias[i].size() * sizeof(uint16_t), VX_MEM_READ, &densityMLPBiasBuffers[i]));
 	}
 	
 	vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
@@ -244,6 +245,10 @@ int main(int argc, char** argv) {
 	vx_buffer_h outputBuffer = nullptr;
 	CHECK(vx_buffer_create(device, rays.size() * sizeof(float), VX_MEM_READ_WRITE, &outputBuffer));
 
+	vx_buffer_h densityInputScratch = nullptr;
+	CHECK(vx_buffer_create(device, 8 * 32 * sizeof(uint16_t), VX_MEM_READ_WRITE, &densityInputScratch));
+	vx_buffer_h densityL1Output = nullptr;
+	CHECK(vx_buffer_create(device, 8 * 64 * sizeof(uint32_t), VX_MEM_READ_WRITE, &densityL1Output));
 
     vx_module_h module_ = nullptr;
     vx_kernel_h kernel = nullptr;
@@ -264,12 +269,14 @@ int main(int argc, char** argv) {
 		CHECK(vx_buffer_address(colorMLPBiasBuffers[i], &kernelArgs.colorMLPBiasAddr[i]));
 	}
 	CHECK(vx_buffer_address(outputBuffer, &kernelArgs.colorOut));
+	CHECK(vx_buffer_address(densityInputScratch, &kernelArgs.densityInputScratch));
+	CHECK(vx_buffer_address(densityL1Output, &kernelArgs.densityL1Output));
 
 	CHECK(vx_enqueue_write(q, rayBuffer, 0, rays.data(), rayBufferSize, 0, nullptr, nullptr));
 	CHECK(vx_enqueue_write(q, lookupTableBuffer, 0, lookupTables.data(), lookupTables.size() * sizeof(float), 0, nullptr, nullptr));
 	for (int i = 0; i < densityMLPWeights.size(); i++) {
 		CHECK(vx_enqueue_write(q, densityMLPWeightBuffers[i], 0, densityMLPWeights[i].data(), densityMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));
-		CHECK(vx_enqueue_write(q, densityMLPBiasBuffers[i],   0, densityMLPBias[i].data(),    densityMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
+		CHECK(vx_enqueue_write(q, densityMLPBiasBuffers[i],   0, densityMLPBias[i].data(),    densityMLPBias[i].size() * sizeof(uint16_t),    0, nullptr, nullptr));
 	}
 	for (int i = 0; i < colorMLPWeights.size(); i++) {
 		CHECK(vx_enqueue_write(q, colorMLPWeightBuffers[i], 0, colorMLPWeights[i].data(), colorMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));

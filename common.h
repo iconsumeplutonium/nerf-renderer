@@ -42,6 +42,10 @@ typedef struct {
 	uint64_t colorMLPBiasAddr[3];
 
 	uint64_t colorOut;
+
+	// scratch buffers for the tensor core bullshit
+	uint64_t densityInputScratch;
+	uint64_t densityL1Output;
 } kernel_arg_t;
 
 #endif
