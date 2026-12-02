@@ -79,6 +79,8 @@ things to do:
 
 So normally, for evaulating density, each thread produces a 32-element feature vector, and multiplies that by the first layer of the density matrix (32 x 64). 
 
-to tensorcoreify this, first, each thread writes its 32-vector into a scratch buffer or something, and creates a big 32x32 matrix.
+to tensorcoreify this, first, each thread writes its 32-vector into a scratch buffer or something, and creates a big 8x32 matrix. This is because we're using 8 threads per warp (something something tensor core tile size)
 
-this 32x32 matrix and the 32x64 density matrix are then sent to the tensor core to be multiplied. This returns a 32x64 matrix, where each row `i` is thread `i`'s 64 element vector representing the output of its density layer 1 MLP. 
+this 8x32 matrix and the 32x64 density matrix are then sent to the tensor core to be multiplied. This returns a 8x64 matrix, where each row `i` is thread `i`'s 64 element vector representing the output of its density layer 1 MLP. 
+
+each row reads back its row, adds the bias and does the relu, then writes it back to another buffer, producing an 8x64 matrix. this is multiplied by the second layer, which is 64x16, and the output is an 8x16 matrix. each row reads that back. 

@@ -100,15 +100,37 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 		rayBufferPtr[idx * 3 + 2] 
 	);
 
+	// do the slab test. the scnee is a 3x3 box on the origin
+	float l[3] = {-1.5f, 1.5f, 1.5f};
+	float h[3] = {1.5f, -1.5f, -1.5f};
+	float tclose = -10.0f;
+	float tfar = 10.0f;
+	for (int i = 0; i < 3; i++) {
+		if (abs(v3index(direction, i)) < 1e-4) continue; // close to 0
+
+		float tlow  = (l[i] - arg->camOrigin[i]) / v3index(direction, i);
+		float thigh = (h[i] - arg->camOrigin[i]) / v3index(direction, i);
+
+		tclose = fmax(tclose, fmin(tlow, thigh));
+		tfar   = fmin(tfar,   fmax(tlow, thigh));
+	}
+
+
+
 	const float near = 2.0f;
 	const float far = 6.0f;
-	const int numSamples = 192;
-	const float step = (far - near) / (float) numSamples;
+	const int numSamples = 8; // 192;
+	// const float step = (far - near) / (float) numSamples;
+	const float step = (tfar - tclose) / (float) numSamples;
+
+	int startSample = ceil((tclose - near - (step/2.0f)) / step);
+	int endSample = floor((tfar - near - (step/2.0f)) / step);
 
 	float accumulatedTransmittance = 1.0f;
 	vec3 color = v3(0.0f, 0.0f, 0.0f);
 
-	for (int sampleNum = numSamples / 2; sampleNum < numSamples; sampleNum += numSamples) {
+	// for (int sampleNum = numSamples / 2; sampleNum < numSamples; sampleNum += numSamples) {
+	for (int sampleNum = startSample; sampleNum <= endSample; sampleNum++) {
 		// the middle of each interval
 		// 2 (near plane)                                                                 6 (far plane)
 		//        |----------|----------|----------|----------|----------|----------|----------|
@@ -119,7 +141,34 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 		// thus, sampleNum*step gets the start of the interval, then you offset by half a step. 
 		// then you add near, so that it starts at the near plane, and goes to the far plane
 		float t = near + (sampleNum * step + (step / 2.0f));
+		// float t = tclose + (sampleNum * step + (step / 2.0f));
 		vec3 samplePoint = v3add(origin, v3scale(direction, t));
+
+
+
+
+/*
+
+each sample point is calculated as 
+
+near + (sampleNum * step + step/2) = tclose
+       (sampleNum * step + step/2) = tclose - near
+       sampleNum * step            = tclose - near - step/2
+       sampleNum                   = (tclose - near - step/2) / step
+
+
+near + 
+. 192 samples
+.            -tclose + (....)
+.
+.
+.            -tfar + (...)
+.
+far + (sampleNum * step + step/2)
+
+
+
+*/
 
 		// check if it sin the box
 		vec3 scaledPoint = v3scale(samplePoint, 1.0f/3.0f);

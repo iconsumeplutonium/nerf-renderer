@@ -19,6 +19,11 @@ static inline float v3dot(vec3 a, vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; 
 static inline vec3 v3cross(vec3 a, vec3 b) {
 	return v3(a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x);
 }
+static inline float v3index(vec3 a, int index) {
+	if (index == 0) return a.x;
+	if (index == 1) return a.y;
+	return a.z;
+}
 //extra i added
 typedef struct vec2 {
 	float x, y;
