@@ -39,30 +39,34 @@ typedef struct {
 	float camOrigin[3];
 
 	uint64_t lookupTable;
+	uint64_t occupancyGrid;
+	uint64_t bufferOffset;
+	uint64_t featureBuffer;
+} sample_point_kernel_arg_t;
+
+typedef struct {
+	// uint32_t numRays;
+	// uint64_t rayBuffer;
+	// float camOrigin[3];
+	// this is just bufferOffset in the sample point kernel. needed here because...idk something to do with idx or osme shit
+	uint64_t totalRowsAddr; 
 
 	uint64_t densityMLPWeightsAddr[2];
 	uint64_t densityMLPBiasAddr[2];
 
-	uint64_t colorMLPWeightsAddr[3];
-	uint64_t colorMLPBiasAddr[3];
+	// uint64_t colorMLPWeightsAddr[3];
+	// uint64_t colorMLPBiasAddr[3];
 
-	uint64_t colorOut;
+	// uint64_t colorOut;
 
 	// scratch buffers for the tensor core bullshit
-	uint64_t densityInputScratch;
+	uint64_t densityInput;
 	uint64_t densityL1Output;
 	uint64_t densityL2InputScratch;
 	uint64_t densityL2Output;
-} kernel_arg_t;
+	uint64_t densityOutput;
 
-typedef struct {
-	uint32_t numRays;
-	uint64_t rayBuffer;
-	float camOrigin[3];
-
-	uint64_t lookupTable;
-	uint64_t bufferOffset;
-	uint64_t featureBuffer;
-} sample_point_kernel_arg_t;
+	// uint64_t colorInput; // this is the densityL2Output + the bias, and the ray positional encoding
+} tensor_kernel_arg_t;
 
 #endif

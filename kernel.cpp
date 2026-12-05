@@ -68,12 +68,23 @@ static inline uint16_t fp32tofp16(float x) {
     return bits;
 }
 
+static inline bool isCellOccupied(const uint8_t* grid, vec3& ndc) {
+    uint32_t cx = (uint32_t)(ndc.x * 128.0f);
+    uint32_t cy = (uint32_t)(ndc.y * 128.0f);
+    uint32_t cz = (uint32_t)(ndc.z * 128.0f);
+    if (cx > 127u) cx = 127u;
+    if (cy > 127u) cy = 127u;
+    if (cz > 127u) cz = 127u;
+    return grid[cx + 128u * (cy + 128u * cz)] != 0;
+}
 
-__kernel void kernel_samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
+
+__kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 	const float* rayBufferPtr = reinterpret_cast<float*>(arg->rayBuffer);
 	float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
 	uint16_t* featureBufferPtr = reinterpret_cast<uint16_t*>(arg->featureBuffer);
 	uint32_t* sharedOffsetNumber = reinterpret_cast<uint32_t*>(arg->bufferOffset);
+	uint8_t* occupancyGrid = reinterpret_cast<uint8_t*>(arg->occupancyGrid);
 	
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= arg->numRays) return;
@@ -84,7 +95,6 @@ __kernel void kernel_samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ ar
 		rayBufferPtr[idx * 3 + 1],
 		rayBufferPtr[idx * 3 + 2] 
 	);
-
 
 	const float near = 2.0f;
 	const float far = 6.0f;
@@ -135,9 +145,9 @@ __kernel void kernel_samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ ar
 		}
 
 
-
 		// add 0.5 so the point is in [0, 1] on all axes
 		vec3 ndcPoint = v3translate(scaledPoint, 0.5f);
+		if (!isCellOccupied(occupancyGrid, ndcPoint)) continue;
 		
 		// float features[32];
 		for (int level = 0; level < 16; level++) {
@@ -186,235 +196,69 @@ __kernel void kernel_samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ ar
 }
 
 
-__kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
-	const float* rayBufferPtr = reinterpret_cast<float*>(arg->rayBuffer);
-	float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
-	float* colorOut = reinterpret_cast<float*>(arg->colorOut);
+__kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
+	uint32_t totalRows = *reinterpret_cast<uint32_t*>(arg->totalRowsAddr);
+	if (blockIdx.x * 8 >= totalRows) return;
 
 	const uint16_t* densityW0 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[0]);
-	const float* densityB0 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[0]);
 	const uint16_t* densityW1 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[1]);
+	const float* densityB0 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[0]);
 	const float* densityB1 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[1]);
 
-	const float* colorW0 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[0]);
-	const float* colorB0 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[0]);
-	const float* colorW1 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[1]);
-	const float* colorB1 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[1]);
-	const float* colorW2 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[2]);
-	const float* colorB2 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[2]);
+	// const float* colorW0 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[0]);
+	// const float* colorB0 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[0]);
+	// const float* colorW1 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[1]);
+	// const float* colorB1 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[1]);
+	// const float* colorW2 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[2]);
+	// const float* colorB2 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[2]);
 
-	uint16_t* densityInput = reinterpret_cast<uint16_t*>(arg->densityInputScratch) + blockIdx.x * 8 * 32;
+	uint16_t* densityInput = reinterpret_cast<uint16_t*>(arg->densityInput) + blockIdx.x * 8 * 32;
 	float* densityL1Output = reinterpret_cast<float*>(arg->densityL1Output) + blockIdx.x * 8 * 64;
 	uint16_t* densityL2Input = reinterpret_cast<uint16_t*>(arg->densityL2InputScratch) + blockIdx.x * 8 * 64;
 	float* densityL2Output = reinterpret_cast<float*>(arg->densityL2Output) + blockIdx.x * 8 * 16;
+	float* densityOutput = reinterpret_cast<float*>(arg->densityOutput) + blockIdx.x * 8 * 16;
 	
-	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-	if (idx >= arg->numRays) return;
-
-	vec3 origin = v3(arg->camOrigin[0], arg->camOrigin[1], arg->camOrigin[2]);
-	vec3 direction = v3(		
-		rayBufferPtr[idx * 3],    
-		rayBufferPtr[idx * 3 + 1],
-		rayBufferPtr[idx * 3 + 2] 
-	);
-
-	// do the slab test. the scnee is a 3x3 box on the origin
-	// adapted from https://en.wikipedia.org/wiki/Slab_method#Algorithm
-	// float l[3] = {-1.5f, 1.5f, 1.5f};
-	// float h[3] = {1.5f, -1.5f, -1.5f};
-	// float tclose = -10.0f;
-	// float tfar = 10.0f;
-	// for (int i = 0; i < 3; i++) {
-	// 	if (abs(v3index(direction, i)) < 1e-4) continue; // close to 0
-
-	// 	float tlow  = (l[i] - arg->camOrigin[i]) / v3index(direction, i);
-	// 	float thigh = (h[i] - arg->camOrigin[i]) / v3index(direction, i);
-
-	// 	tclose = fmax(tclose, fmin(tlow, thigh));
-	// 	tfar   = fmin(tfar,   fmax(tlow, thigh));
-	// }
-
-	/*
-	192 sample points go from the near plane to the far plane, but in some cases, theere
-	many points wont be in the box. 
-
-					+-------------------------------------------+
-					|             								|
-	near |.........................................................................| far    <--- the ray
-					|             								|
-					+-------------------------------------------+					
-		
-	normally you'd do something like "for each ray,loop throuh 192 points. if the poitn is outside the box, continue."
-	thats bad here, because we do tensor operations. tensor requests are warp-wide and if only some threads in the warp do the
-	tensor stuff, it fucks with the tensor tile size or some bullshit. 
-
-	so to fix it, first, we need to calculate only the sample points on the ray that are within the box. 
-
-	first, we do the slab test above, and figure out at what time "tclose" does the ray enter the box, and at what time "tfar"
-	does it exit the box. knowing this, we now need to figure out which sample point equals tclose. 
-
-	Each sample point is calculated as: near + (sampleNum * step + step/2) = t
-
-	so we set it equal to tclose and solve for sampleNum:
-
-	near + (sampleNum * step + step/2) = tclose
-		   (sampleNum * step + step/2) = tclose - near
-		    sampleNum * step           = tclose - near - step/2
-		    sampleNum                  = (tclose - near - step/2) / step
-
+	// multiply input matrix by density layer 1
+	ctx::fragment_a   fragA;
+	ctx::fragment_b   fragB;
+	ctx::fragment_acc fragC;
+	for (size_t n = 0; n < 64; n += ctx::tileN) {
+		ctx::fill_fragment(fragC, 0);
+		for (size_t k = 0; k < 32; k += ctx::tileK) {
+			ctx::load_matrix_sync(fragA, densityInput + k, 32);
+			ctx::load_matrix_sync<vt::col_major>(fragB, densityW0 + n * 32 + k, 32);
+			ctx::mma_sync(fragC, fragA, fragB, fragC);
+		}
+		ctx::store_matrix_sync(densityL1Output + n, fragC, 64);
+	}
 	
-	the same equation applies to tfar. so now, 
-
-
-	*/
-
-
-
-	const float near = 2.0f;
-	const float far = 6.0f;
-	const int numSamples = 8; // 192;
-	const float step = (far - near) / (float) numSamples;
-	// const float step = (tfar - tclose) / (float) numSamples;
-
-	// int startSample = 0;//ceil((tclose - near - (step/2.0f)) / step);
-	// int endSample = numSamples-1;((tfar - near - (step/2.0f)) / step);
-
-	float accumulatedTransmittance = 1.0f;
-	vec3 color = v3(0.0f, 0.0f, 0.0f);
-
-	for (int sampleNum = numSamples / 2; sampleNum < numSamples; sampleNum += numSamples) {
-	// for (int sampleNum = startSample; sampleNum <= endSample; sampleNum++) {
-		// the middle of each interval
-		// 2 (near plane)                                                                 6 (far plane)
-		//        |----------|----------|----------|----------|----------|----------|----------|
-		//             ^          ^          ^
-		// first sample offset    all subsequent steps are 1 full step away.
-		// by half a step
-		// -----
-		// thus, sampleNum*step gets the start of the interval, then you offset by half a step. 
-		// then you add near, so that it starts at the near plane, and goes to the far plane
-		float t = near + (sampleNum * step + (step / 2.0f));
-		// float t = tclose + (sampleNum * step + (step / 2.0f));
-		vec3 samplePoint = v3add(origin, v3scale(direction, t));
-
-		// check if it sin the box
-		vec3 scaledPoint = v3scale(samplePoint, 1.0f/3.0f);
-		// if (scaledPoint.x < -0.5f || scaledPoint.y < -0.5f || scaledPoint.z < -0.5f || scaledPoint.x > 0.5f || scaledPoint.y > 0.5f || scaledPoint.z > 0.5f) {
-		// 	continue;
-		// }
-
-		// add 0.5 so the point is in [0, 1] on all axes
-		vec3 ndcPoint = v3translate(scaledPoint, 0.5f);
-		
-		float features[32];
-		for (int level = 0; level < 16; level++) {
-			vec3 pointInBox = v3scale(ndcPoint, resolutions[level]);  
-			float* baseTablePtr = lookupTablePtr + (524288 * 2 * level);
-
-			uint32_t flooredx = (uint32_t) pointInBox.x;
-			uint32_t flooredy = (uint32_t) pointInBox.y;
-			uint32_t flooredz = (uint32_t) pointInBox.z;
-			vec3 floored = v3((float)flooredx, (float)flooredy, (float)flooredz);
-			// the 8 corners are gonna be either floor(x) or ceil(x), floor(y) or ceil(y), floor(z) or ceil(z)
-			// precompute the hashes of the floor and ceil of x y and z and store them in this array
-			uint32_t hashes[3][2] = {
-				{flooredx,                flooredx + 1               },
-				{flooredy * 2654435761u, (flooredy + 1) * 2654435761u},
-				{flooredz * 805459861u , (flooredz + 1) * 805459861u },
-			};
-			float temp[8][2];
-
-			// goes from 000 to 111 in binary, which represents the corners
-			// if the bit is 0, use the floor, if the bit is 1, use the ceil
-			for (int i = 0; i < 8; i++) { 
-				int vertx = ((i >> 2) & 1);
-				int verty = ((i >> 1) & 1);
-				int vertz = ((i     ) & 1);
-				
-				//                       x                  y                  z     (vertxyz is either 0 or 1, or floor/ceil)   
-				uint32_t index = (hashes[0][vertx] ^ hashes[1][verty] ^ hashes[2][vertz]) & 524287u;
+	// add bias, do relu
+	for (int i = 0; i < 64; i++) {
+		densityL2Input[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(densityL1Output[threadIdx.x * 64 + i] + densityB0[i], 0.0f));
+	}
 	
-				// look up
-				float feature1 = *(baseTablePtr + (index * 2));
-				float feature2 = *(baseTablePtr + (index * 2 + 1));
-
-				temp[i][0] = feature1;
-				temp[i][1] = feature2;
-			}
-			
-			// trilinear lerp
-			vec2 featureForSample = trilerp(pointInBox, floored, temp);
-			features[level * 2] = featureForSample.x;
-			features[level * 2 + 1] = featureForSample.y;
+	// density layer 2
+	for (size_t n = 0; n < 16; n += ctx::tileN) {
+		ctx::fill_fragment(fragC, 0);
+		for (size_t k = 0; k < 64; k += ctx::tileK) {
+			ctx::load_matrix_sync(fragA, densityL2Input + k, 64);
+			ctx::load_matrix_sync<vt::col_major>(fragB, densityW1 + n * 64 + k, 64);
+			ctx::mma_sync(fragC, fragA, fragB, fragC);
 		}
+		ctx::store_matrix_sync(densityL2Output + n, fragC, 16);
+	}
 
-		// density mlp crap
-		// write the feature vector to the memory location
-		for (int i = 0; i < 32; i++) {
-			densityInput[threadIdx.x * 32 + i] = fp32tofp16(features[i]);
-		}
 
-		// multiply input matrix by density layer 1
-		ctx::fragment_a   fragA;
-		ctx::fragment_b   fragB;
-		ctx::fragment_acc fragC;
-		for (size_t n = 0; n < 64; n += ctx::tileN) {
-			ctx::fill_fragment(fragC, 0);
-			for (size_t k = 0; k < 32; k += ctx::tileK) {
-				ctx::load_matrix_sync(fragA, densityInput + k, 32);
-				ctx::load_matrix_sync<vt::col_major>(fragB, densityW0 + n * 32 + k, 32);
-				ctx::mma_sync(fragC, fragA, fragB, fragC);
-			}
-			ctx::store_matrix_sync(densityL1Output + n, fragC, 64);
-		}
 
-		// add bias, do relu
-		for (int i = 0; i < 64; i++) {
-			densityL2Input[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(densityL1Output[threadIdx.x * 64 + i] + densityB0[i], 0.0f));
-		}
-
-		// density layer 2
-		for (size_t n = 0; n < 16; n += ctx::tileN) {
-			ctx::fill_fragment(fragC, 0);
-			for (size_t k = 0; k < 64; k += ctx::tileK) {
-				ctx::load_matrix_sync(fragA, densityL2Input + k, 64);
-				ctx::load_matrix_sync<vt::col_major>(fragB, densityW1 + n * 64 + k, 64);
-				ctx::mma_sync(fragC, fragA, fragB, fragC);
-			}
-			ctx::store_matrix_sync(densityL2Output + n, fragC, 16);
-		}
-
-		// read it back
-		float densityOut[16];
-		for (int i = 0; i < 16; i++) {
-			densityOut[i] = densityL2Output[threadIdx.x * 16 + i] + densityB1[i];
-		}
+	// read it back
+	for (int i = 0; i < 16; i++) {
+		densityOutput[threadIdx.x * 16 + i] = densityL2Output[threadIdx.x * 16 + i] + densityB1[i];
+	}
+}
 
 
 
 
-
-
-		// pass the feature vector through the density mlp
-		// density layer 1 and 2
-		// float densityH0[64];
-		// for (uint32_t o = 0; o < 64; o++) {
-		// 	float acc = densityB0[o];
-		// 	for (uint32_t i = 0; i < 32; i++) {
-		// 		acc += features[i] * densityW0[o * 32 + i];
-		// 	}
-		// 	densityH0[o] = std::max(acc, 0.0f);
-		// }
-		
-		// // density layer 2
-		// float densityOut[16];
-		// for (uint32_t o = 0; o < 16; o++) {
-		// 	float acc = densityB1[o];
-		// 	for (uint32_t i = 0; i < 64; i++) {
-		// 		acc += densityH0[i] * densityW1[o * 64 + i];
-		// 	}
-		// 	densityOut[o] = acc;
-		// }
 
 		// // combine the density vector and positional encoding bullshit
 		// float colorMLPInput[43];
@@ -463,27 +307,21 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
 		// 	rgb[o] = 1.0f / (1.0f + expf(-acc));
 		// }
 		// vec3 predictedColor = v3(rgb[0], rgb[1], rgb[2]);
-		vec3 predictedColor = v3(0.0f, 0.0f, 0.0f);
-
-		float featSum = 0.0f;
-		for (int k = 0; k < 32; k++) featSum += features[k];
 
 		// // the actual density is in 0, 1-15 are other bullshit numbers it learns about the scene
 		// // its the ln of the density
 		// // float density = exp(densityOut[0]);
-		float density = 1.0f;
-		float alpha = 1.0f - exp(-density * step);
-		float weight = accumulatedTransmittance * alpha;
-		accumulatedTransmittance *= (1.0f - alpha);
-		color = v3add(color, v3scale(predictedColor, weight));
+		// float density = 1.0f;
+		// float alpha = 1.0f - exp(-density * step);
+		// float weight = accumulatedTransmittance * alpha;
+		// accumulatedTransmittance *= (1.0f - alpha);
+		// color = v3add(color, v3scale(predictedColor, weight));
 
-		if (accumulatedTransmittance < 10e-4) break;
-	}
-	
-	vec3 backgroundBullshit = v3(accumulatedTransmittance, accumulatedTransmittance, accumulatedTransmittance);
-	color = v3add(color, backgroundBullshit);
+		// if (accumulatedTransmittance < 10e-4) break;
 
-	colorOut[idx * 3 ] = color.x;
-	colorOut[idx * 3 + 1] = color.y;
-	colorOut[idx * 3 + 2] = color.z;
-}
+	// vec3 backgroundBullshit = v3(accumulatedTransmittance, accumulatedTransmittance, accumulatedTransmittance);
+	// color = v3add(color, backgroundBullshit);
+
+	// colorOut[idx * 3 ] = color.x;
+	// colorOut[idx * 3 + 1] = color.y;
+	// colorOut[idx * 3 + 2] = color.z;

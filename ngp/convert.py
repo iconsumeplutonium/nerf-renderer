@@ -119,7 +119,8 @@ def createOccupancyGrid(
 	opacity: Tensor = 1.0 - torch.exp(-maxDensity * step)
 	grid: Tensor = (opacity > opacityThreshold).to(torch.uint8)
 
-	grid.cpu().numpy().tofile(OUTPUT_PATH)
+	packed: np.ndarray = np.packbits(grid.cpu().numpy(), bitorder="little")
+	packed.tofile(OUTPUT_PATH)
 	occupiedFraction: float = grid.float().mean().item()
 	print(f"occupied: {int(grid.sum().item())} / {total} cells ({100.0 * occupiedFraction:.2f}%)")
 	print(f"wrote {OUTPUT_PATH}")
