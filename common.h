@@ -55,4 +55,14 @@ typedef struct {
 	uint64_t densityL2Output;
 } kernel_arg_t;
 
+typedef struct {
+	uint32_t numRays;
+	uint64_t rayBuffer;
+	float camOrigin[3];
+
+	uint64_t lookupTable;
+	uint64_t bufferOffset;
+	uint64_t featureBuffer;
+} sample_point_kernel_arg_t;
+
 #endif

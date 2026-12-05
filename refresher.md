@@ -73,6 +73,9 @@ things to do:
 * make a better version that uses the tensor cores for mlp shit
 * make an even better version that calculates sample points all at once via a big matrix (the way pytorch does it)
 * figure out the neurex optimization shit and do that
+* instant ngp 3 kernels? also 
+
+>  In large scenes, we additionally cascade the occupancy grid and distribute samples exponentially rather than uniformly along the ray.
 
 
 ### tensor core slop
