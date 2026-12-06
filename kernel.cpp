@@ -30,6 +30,11 @@ static constexpr uint32_t resolutions[16] = {16, 22, 30, 42, 58, 80, 111, 153, 2
 #define c110 6
 #define c111 7
 
+const float near = 2.0f;
+const float far = 6.0f;
+const int numSamples = 16;
+const float step = (far - near) / (float) numSamples;
+
 // called that because otherwise this shit gets confused between this function and std::lerp
 inline float myLerp(float a, float b, float p) {
 	return (1.0f - p) * a + p * b; 
@@ -68,6 +73,7 @@ static inline uint16_t fp32tofp16(float x) {
     return bits;
 }
 
+// looks up ndc point in the 128^3 grid, and returns the occupied bit
 static inline bool isCellOccupied(const uint8_t* grid, vec3& ndc) {
     uint32_t cx = (uint32_t)(ndc.x * 128.0f);
     uint32_t cy = (uint32_t)(ndc.y * 128.0f);
@@ -75,7 +81,9 @@ static inline bool isCellOccupied(const uint8_t* grid, vec3& ndc) {
     if (cx > 127u) cx = 127u;
     if (cy > 127u) cy = 127u;
     if (cz > 127u) cz = 127u;
-    return grid[cx + 128u * (cy + 128u * cz)] != 0;
+
+	uint32_t cell = cx + 128u * (cy + 128u * cz);
+	return (grid[cell >> 3] >> (cell & 7u)) & 1u;
 }
 
 // eveyr thead in this kernel maps to 1 ray
@@ -90,6 +98,8 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 	uint8_t* occupancyGrid       = reinterpret_cast<uint8_t*>(arg->occupancyGrid);
 	float* rayPosEncoding        = reinterpret_cast<float*>(arg->rayPosEncodingPtr) + (27 * idx);
 	uint32_t* rowRayLookup       = reinterpret_cast<uint32_t*>(arg->rowRayLookupPtr);
+	uint32_t* rayToSampleOffset  = reinterpret_cast<uint32_t*>(arg->rayToSampleOffsetPtr);
+	uint32_t* rayToNumSamples    = reinterpret_cast<uint32_t*>(arg->rayToNumSamplesPtr);
 
 	vec3 origin = v3(arg->camOrigin[0], arg->camOrigin[1], arg->camOrigin[2]);
 	vec3 direction = v3(		
@@ -112,10 +122,6 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 		rayPosEncoding[base + 5] = cosf(freq * direction.z);
 	}
 
-	const float near = 2.0f;
-	const float far = 6.0f;
-	const int numSamples = 16;
-	const float step = (far - near) / (float) numSamples;
 
 	int numSamplesInBox = 0;
 	for (int sampleNum = 0; sampleNum < numSamples; sampleNum++) {
@@ -128,7 +134,10 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 			continue;
 		}
 
-		numSamplesInBox++;			
+		vec3 ndcPoint = v3translate(scaledPoint, 0.5f);
+		if (!isCellOccupied(occupancyGrid, ndcPoint)) continue;
+
+		numSamplesInBox++;
 	}
 
 	/*
@@ -214,7 +223,11 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 		rowRayLookup[bufferOffset / 32 + i] = idx;
 	}
 
-	for (int sampleNum = 0; sampleNum < numSamples; sampleNum ++) {
+	rayToSampleOffset[idx] = bufferOffset / 32;
+	rayToNumSamples[idx]   = numSamplesInBox;
+
+	int row = 0; // like sampleNum, but only counts pointsin the box
+	for (int sampleNum = 0; sampleNum < numSamples; sampleNum++) {
 		// the middle of each interval
 		// 2 (near plane)                                                                 6 (far plane)
 		//        |----------|----------|----------|----------|----------|----------|----------|
@@ -277,17 +290,18 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 			
 			// trilinear lerp
 			vec2 featureForSample = trilerp(pointInBox, floored, temp);
-			featureBuffer[numSamplesInBox * 32 + (level * 2)] = fp32tofp16(featureForSample.x);
-			featureBuffer[numSamplesInBox * 32 + (level * 2 + 1)] = fp32tofp16(featureForSample.y);
+			featureBuffer[row * 32 + (level * 2)] = fp32tofp16(featureForSample.x);
+			featureBuffer[row * 32 + (level * 2 + 1)] = fp32tofp16(featureForSample.y);
 		}
 		
+		row++;
 	}	
 }
 
 // every thread in this kernel masp to 1 row of the 
 __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-	uint32_t totalRows = *reinterpret_cast<uint32_t*>(arg->totalRowsAddr);
+	uint32_t totalRows = *reinterpret_cast<uint32_t*>(arg->totalRowsAddr) / 32;
 	if (blockIdx.x * 8 >= totalRows) return;
 
 	const uint16_t* densityW0 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[0]);
@@ -299,7 +313,7 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	float*    densityL1Output = reinterpret_cast<float*>   (arg->densityL1Output)       + blockIdx.x * 8 * 64;
 	uint16_t* densityL2Input  = reinterpret_cast<uint16_t*>(arg->densityL2InputScratch) + blockIdx.x * 8 * 64;
 	float*    densityL2Output = reinterpret_cast<float*>   (arg->densityL2Output)       + blockIdx.x * 8 * 16;
-	// float*    densityOutput   = reinterpret_cast<float*>   (arg->densityOutput)         + blockIdx.x * 8 * 16;
+	float*    densityOutput   = reinterpret_cast<float*>   (arg->densityOutput)         + blockIdx.x * 8 * 16;
 
 	const uint16_t* colorW0   = reinterpret_cast<uint16_t*>(arg->colorMLPWeightsAddr[0]);
 	const float*    colorB0   = reinterpret_cast<float*>   (arg->colorMLPBiasAddr[0]);
@@ -332,12 +346,14 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 		}
 		ctx::store_matrix_sync(densityL1Output + n, fragC, 64);
 	}
-	
+	vx_fence();
+
 	// add bias, do relu
 	for (int i = 0; i < 64; i++) {
 		densityL2Input[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(densityL1Output[threadIdx.x * 64 + i] + densityB0[i], 0.0f));
 	}
-	
+	vx_fence();
+
 	// density layer 2
 	for (size_t n = 0; n < 16; n += ctx::tileN) {
 		ctx::fill_fragment(fragC, 0);
@@ -348,11 +364,16 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 		}
 		ctx::store_matrix_sync(densityL2Output + n, fragC, 16);
 	}
+	vx_fence();
 
+	for (int i = 0; i < 16; i++) {
+		densityOutput[threadIdx.x * 16 + i] = densityL2Output[threadIdx.x * 16 + i] + densityB1[i];
+	}
+	vx_fence();
 
 	// set up color input matrix (8x64)
 	for (int i = 0; i < 16; i++) {
-		colorInput[threadIdx.x * 64 + i] = fp32tofp16(densityL2Output[threadIdx.x * 16 + i] + densityB1[i]); // read the output and add bias to lat densy layer
+		colorInput[threadIdx.x * 64 + i] = fp32tofp16(densityOutput[threadIdx.x * 16 + i]); // read the output and add bias to lat densy layer
 	}
 	for (int i = 0; i < 27; i++) {
 		colorInput[threadIdx.x * 64 + 16 + i] = fp32tofp16(rayPosEncoding[rayIndex * 27 + i]);
@@ -420,57 +441,50 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 }
 
 
+// every thread in this one is also 1 ray
+__kernel void accumulation_kernel_main(accumulation_kernel_arg_t* __UNIFORM__ arg) {
+	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+	if (idx >= arg->numRays) return;
 
+	const float*    densityBuffer      = reinterpret_cast<float*>(arg->densityMLPOutputPtr);
+	const float*    colorBuffer        = reinterpret_cast<float*>(arg->colorMLPOutputPtr);
+	const uint32_t* rayToSampleOffset  = reinterpret_cast<uint32_t*>(arg->rayToSampleOffsetPtr);
+	const uint32_t* rayToNumSamples    = reinterpret_cast<uint32_t*>(arg->rayToNumSamplesPtr);
+	float* colorOutput                 = reinterpret_cast<float*>(arg->colorOut);
+
+	int offsetInBuffer = rayToSampleOffset[idx];
+	int numSamples = rayToNumSamples[idx];
+	float accumulatedTransmittance = 1.0f;
+	vec3 color = v3(0.0f, 0.0f, 0.0f);
+
+	for (int i = 0; i < numSamples; i++) {
+		float density = expf(densityBuffer[(offsetInBuffer * 16) + (i * 16)]);
+		float alpha = 1.0f - expf(-density * step);
+		float weight = accumulatedTransmittance * alpha;
+		accumulatedTransmittance *= (1.0f - alpha);
+		
+		vec3 predictedColor = v3(
+			colorBuffer[offsetInBuffer * 3 + (i * 3)],
+			colorBuffer[offsetInBuffer * 3 + (i * 3) + 1],
+			colorBuffer[offsetInBuffer * 3 + (i * 3) + 2]
+		);
+
+		color = v3add(color, v3scale(predictedColor, weight));
+
+		if (accumulatedTransmittance < 10e-4) break;
+	}
+
+	vec3 backgroundBullshit = v3(accumulatedTransmittance, accumulatedTransmittance, accumulatedTransmittance);
+	color = v3add(color, backgroundBullshit);
+
+	colorOutput[idx * 3]     = color.x;
+	colorOutput[idx * 3 + 1] = color.y;
+	colorOutput[idx * 3 + 2] = color.z;
+}
 
 
 		// // combine the density vector and positional encoding bullshit
-		// float colorMLPInput[43];
-		// for (int i = 0; i < 16; i++) {
-		// 	colorMLPInput[i] = densityOut[i];
-		// }
-		// colorMLPInput[16] = direction.x;
-		// colorMLPInput[17] = direction.y;
-		// colorMLPInput[18] = direction.z;
-		// for (int i = 0; i < 4; i++) {
-		// 	float freq = (float)(1 << i);   // 1, 2, 4, 8
-		// 	int base = 19 + i * 6;
-		// 	colorMLPInput[base + 0] = sinf(freq * direction.x);
-		// 	colorMLPInput[base + 1] = sinf(freq * direction.y);
-		// 	colorMLPInput[base + 2] = sinf(freq * direction.z);
-		// 	colorMLPInput[base + 3] = cosf(freq * direction.x);
-		// 	colorMLPInput[base + 4] = cosf(freq * direction.y);
-		// 	colorMLPInput[base + 5] = cosf(freq * direction.z);
-		// }
-
-		// // pass it inot the color mlp
-		// float colorH0[64];
-		// for (uint32_t o = 0; o < 64; o++) {
-		// 	float acc = colorB0[o];
-		// 	for (uint32_t i = 0; i < 43; i++) {
-		// 		acc += colorMLPInput[i] * colorW0[o * 43 + i];
-		// 	}
-		// 	colorH0[o] = acc > 0.0f ? acc : 0.0f;
-		// }
-
-		// float colorH1[64];
-		// for (uint32_t o = 0; o < 64; o++) {
-		// 	float acc = colorB1[o];
-		// 	for (uint32_t i = 0; i < 64; i++) {
-		// 		acc += colorH0[i] * colorW1[o * 64 + i];
-		// 	}
-		// 	colorH1[o] = acc > 0.0f ? acc : 0.0f;
-		// }
-
-		// float rgb[3];
-		// for (uint32_t o = 0; o < 3; o++) {
-		// 	float acc = colorB2[o];
-		// 	for (uint32_t i = 0; i < 64; i++) {
-		// 		acc += colorH1[i] * colorW2[o * 64 + i];
-		// 	}
-		// 	rgb[o] = 1.0f / (1.0f + expf(-acc));
-		// }
-		// vec3 predictedColor = v3(rgb[0], rgb[1], rgb[2]);
-
+		
 		// // the actual density is in 0, 1-15 are other bullshit numbers it learns about the scene
 		// // its the ln of the density
 		// // float density = exp(densityOut[0]);

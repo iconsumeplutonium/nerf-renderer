@@ -30,11 +30,9 @@ The first of the 16 outputs is the log of the density. Take `exp` of it to get t
 
 ## Step 5: color network
 
-Color can depend on the viewing angle (highlights, reflections), so this is where the ray's direction comes in.
-
 * Encode the ray direction with positional encoding at different frequencies, which produces 27 numbers.
 * Combine the 16 density MLP outputs and the 27 direction numbers together, which gives 43 numbers
-* Pass that vector into the color MLP. The result is an RGB triple between 0 and 1, represeting predicted color
+* Pass that vector into the color MLP. The result is an RGB triple between 0 and 1, represeting predicted color for that sample point
 
 The camera origin is never an input to either MLP. It is only used to place the sample points in step 1. After that the model knows a 3D position and a viewing direction, and nothing about where the camera is.
 

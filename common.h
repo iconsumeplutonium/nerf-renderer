@@ -45,13 +45,12 @@ typedef struct {
 	
 	uint64_t rayPosEncodingPtr;
 	uint64_t rowRayLookupPtr;
+
+	uint64_t rayToSampleOffsetPtr;
+	uint64_t rayToNumSamplesPtr;
 } sample_point_kernel_arg_t;
 
 typedef struct {
-	// uint32_t numRays;
-	// uint64_t rayBuffer;
-	// float camOrigin[3];
-
 	// this is just bufferOffset in the sample point kernel. needed here because...idk something to do with idx or osme shit
 	uint64_t totalRowsAddr; 
 	uint64_t rayPosEncodingPtr;
@@ -64,7 +63,7 @@ typedef struct {
 	uint64_t densityL1Output;
 	uint64_t densityL2InputScratch;
 	uint64_t densityL2Output;
-	// uint64_t densityOutput;
+	uint64_t densityOutput;
 
 
 	uint64_t colorMLPWeightsAddr[3];
@@ -76,5 +75,17 @@ typedef struct {
 	uint64_t colorOut;
 
 } tensor_kernel_arg_t;
+
+typedef struct {
+	uint32_t numRays;
+	uint64_t densityMLPOutputPtr;
+	uint64_t colorMLPOutputPtr;
+
+	uint64_t rayToSampleOffsetPtr;
+	uint64_t rayToNumSamplesPtr;
+
+	uint64_t colorOut;
+
+} accumulation_kernel_arg_t;
 
 #endif
