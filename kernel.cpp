@@ -78,16 +78,18 @@ static inline bool isCellOccupied(const uint8_t* grid, vec3& ndc) {
     return grid[cx + 128u * (cy + 128u * cz)] != 0;
 }
 
-
+// eveyr thead in this kernel maps to 1 ray
 __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
-	const float* rayBufferPtr = reinterpret_cast<float*>(arg->rayBuffer);
-	float* lookupTablePtr = reinterpret_cast<float*>(arg->lookupTable);
-	uint16_t* featureBufferPtr = reinterpret_cast<uint16_t*>(arg->featureBuffer);
-	uint32_t* sharedOffsetNumber = reinterpret_cast<uint32_t*>(arg->bufferOffset);
-	uint8_t* occupancyGrid = reinterpret_cast<uint8_t*>(arg->occupancyGrid);
-	
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= arg->numRays) return;
+
+	const float* rayBufferPtr    = reinterpret_cast<float*>(arg->rayBuffer);
+	float* lookupTablePtr        = reinterpret_cast<float*>(arg->lookupTable);
+	uint16_t* featureBufferPtr   = reinterpret_cast<uint16_t*>(arg->featureBuffer);
+	uint32_t* sharedOffsetNumber = reinterpret_cast<uint32_t*>(arg->bufferOffset);
+	uint8_t* occupancyGrid       = reinterpret_cast<uint8_t*>(arg->occupancyGrid);
+	float* rayPosEncoding        = reinterpret_cast<float*>(arg->rayPosEncodingPtr) + (27 * idx);
+	uint32_t* rowRayLookup       = reinterpret_cast<uint32_t*>(arg->rowRayLookupPtr);
 
 	vec3 origin = v3(arg->camOrigin[0], arg->camOrigin[1], arg->camOrigin[2]);
 	vec3 direction = v3(		
@@ -95,6 +97,20 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 		rayBufferPtr[idx * 3 + 1],
 		rayBufferPtr[idx * 3 + 2] 
 	);
+	
+	rayPosEncoding[0] = direction.x;
+	rayPosEncoding[1] = direction.y;
+	rayPosEncoding[2] = direction.z;
+	for (int i = 0; i < 4; i++) {
+		float freq = (float)(1 << i);   // 1, 2, 4, 8
+		int base = 6*i + 3;
+		rayPosEncoding[base + 0] = sinf(freq * direction.x);
+		rayPosEncoding[base + 1] = sinf(freq * direction.y);
+		rayPosEncoding[base + 2] = sinf(freq * direction.z);
+		rayPosEncoding[base + 3] = cosf(freq * direction.x);
+		rayPosEncoding[base + 4] = cosf(freq * direction.y);
+		rayPosEncoding[base + 5] = cosf(freq * direction.z);
+	}
 
 	const float near = 2.0f;
 	const float far = 6.0f;
@@ -115,15 +131,89 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 		numSamplesInBox++;			
 	}
 
-	// this thread needs to claim (32 floats * number of samples) continguous floats in memory 
-	// there is a shared offset, shared between all threads. after weve counted the number of samples per thread and know
-	// how much to claim, we atomically increment the offset number by that amount. 
+	/*
+	this thread needs to claim (32 floats * number of samples) continguous floats in memory 
+	there is a shared offset, shared between all threads. after weve counted the number of samples per thread and know
+	how much to claim, we atomically increment the offset number by that amount. 
+	note that this only guarantees atomicity, not ordering, so its not guaranteed that it goes thread 0 then 1 then 2, etc
+
+
+	bufferOffset
+	↓
+	|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||  <--- the buffer
+
+
+
+	first thread 0 atomically claims, say 2 sample points * 32. it gets bufferOffset's current value (0) and increments it to 0 + 2x32 = 64.
+	          bufferOffset
+	    2x32      ↓
+	|-------------|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||  <--- the buffer
+	   thread 0 
+
+
+
+	next, another thread (say thread 2) atomically claims, say 4 sample points * 32. 
+	it gets bufferOffset's current (64), and atomically increments to 64 + 4x32 = 192. 
+	                                        bufferOffset
+	    2x32              4x32                  ↓
+	|-------------|-----------------------------|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||  <--- the buffer
+	   thread 0           thread 2	
+
+
+
+	next, another thread (say thread 1) atomically claims, say 2 sample points * 32
+	it gets bufferOffset's current (192), and atomically increments to 192 + 2x32 = 256
+	                                                                bufferOffset
+	    2x32              4x32                          2x32            ↓	
+	|-------------|-----------------------------|-----------------------|||||||||||||||||||||||||||||||||||||||||||  <--- the buffer
+	   thread 0           thread 2                      thread 1
+
+	
+	
+	so the offsets are
+	t0 = 0
+	t2 = 64
+	t1 = 192
+
+	Each thread can write its sample features in those offsets.
+	
+	Next, each thread needs to indicate which row of the matrix corresponds to which ray. At the moment the matrix looks like this
+	---------------------------------------
+	row 0: ray 0, sample 0's 32-elem vector
+	row 1: ray 0, sample 1's 32-elem vector
+	---------------------------------------
+	row 2: ray 2, sample 0's 32-elem vector
+	row 3: ray 2, sample 1's 32-elem vector
+	row 4: ray 2, sample 2's 32-elem vector
+	row 5: ray 2, sample 3's 32-elem vector
+	---------------------------------------
+	row 6: ray 1, sample 0's 32-elem vector
+	row 7: ray 1, sample 1's 32-elem vector
+	---------------------------------------
+
+	We need a way to create a mapping from row number to which ray it corresponds to. To do this each thread divides its buffer offset by 32 to get
+	t0 = 0   / 32 = 0
+	t2 = 64  / 32 = 2
+	t1 = 192 / 32 = 6
+
+	Then, it can write the ray number in that slot. 
+
+	row number  0 1 2 3 4 5 6 7 
+	ray number  0 0 2 2 2 2 1 1
+
+	why do we need a way to map row number to ray number? In the tensor kernel, each thread is mapped to 1 row of this matrix. 
+	Each row is passed into the density MLP to get 1 density vector per 1 row. 
+	For the color MLP evaluation, each of those threads needs to append the density vector for each row with that row's camera ray encoding. 
+	So each tensor kernel needs to know what ray each sample belongs to. 	
+	*/
 
 	// this function atomically fetches the current valye of sharedOffsetNumber, and then atomically adds numSamples*32 to it
 	int bufferOffset = __atomic_fetch_add(sharedOffsetNumber, numSamplesInBox * 32, __ATOMIC_SEQ_CST);
 	uint16_t* featureBuffer = featureBufferPtr + bufferOffset;
+	for (int i = 0; i < numSamplesInBox; i++) {
+		rowRayLookup[bufferOffset / 32 + i] = idx;
+	}
 
-	int numPointsInBox = 0;
 	for (int sampleNum = 0; sampleNum < numSamples; sampleNum ++) {
 		// the middle of each interval
 		// 2 (near plane)                                                                 6 (far plane)
@@ -187,37 +277,45 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 			
 			// trilinear lerp
 			vec2 featureForSample = trilerp(pointInBox, floored, temp);
-			featureBuffer[numPointsInBox * 32 + (level * 2)] = fp32tofp16(featureForSample.x);
-			featureBuffer[numPointsInBox * 32 + (level * 2 + 1)] = fp32tofp16(featureForSample.y);
+			featureBuffer[numSamplesInBox * 32 + (level * 2)] = fp32tofp16(featureForSample.x);
+			featureBuffer[numSamplesInBox * 32 + (level * 2 + 1)] = fp32tofp16(featureForSample.y);
 		}
 		
-		numPointsInBox++;
 	}	
 }
 
-
+// every thread in this kernel masp to 1 row of the 
 __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
+	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	uint32_t totalRows = *reinterpret_cast<uint32_t*>(arg->totalRowsAddr);
 	if (blockIdx.x * 8 >= totalRows) return;
 
 	const uint16_t* densityW0 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[0]);
 	const uint16_t* densityW1 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[1]);
-	const float* densityB0 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[0]);
-	const float* densityB1 = reinterpret_cast<float*>(arg->densityMLPBiasAddr[1]);
+	const float* densityB0    = reinterpret_cast<float*>   (arg->densityMLPBiasAddr[0]);
+	const float* densityB1    = reinterpret_cast<float*>   (arg->densityMLPBiasAddr[1]);
 
-	// const float* colorW0 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[0]);
-	// const float* colorB0 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[0]);
-	// const float* colorW1 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[1]);
-	// const float* colorB1 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[1]);
-	// const float* colorW2 = reinterpret_cast<float*>(arg->colorMLPWeightsAddr[2]);
-	// const float* colorB2 = reinterpret_cast<float*>(arg->colorMLPBiasAddr[2]);
+	uint16_t* densityInput    = reinterpret_cast<uint16_t*>(arg->densityInput)          + blockIdx.x * 8 * 32;
+	float*    densityL1Output = reinterpret_cast<float*>   (arg->densityL1Output)       + blockIdx.x * 8 * 64;
+	uint16_t* densityL2Input  = reinterpret_cast<uint16_t*>(arg->densityL2InputScratch) + blockIdx.x * 8 * 64;
+	float*    densityL2Output = reinterpret_cast<float*>   (arg->densityL2Output)       + blockIdx.x * 8 * 16;
+	float*    densityOutput   = reinterpret_cast<float*>   (arg->densityOutput)         + blockIdx.x * 8 * 16;
 
-	uint16_t* densityInput = reinterpret_cast<uint16_t*>(arg->densityInput) + blockIdx.x * 8 * 32;
-	float* densityL1Output = reinterpret_cast<float*>(arg->densityL1Output) + blockIdx.x * 8 * 64;
-	uint16_t* densityL2Input = reinterpret_cast<uint16_t*>(arg->densityL2InputScratch) + blockIdx.x * 8 * 64;
-	float* densityL2Output = reinterpret_cast<float*>(arg->densityL2Output) + blockIdx.x * 8 * 16;
-	float* densityOutput = reinterpret_cast<float*>(arg->densityOutput) + blockIdx.x * 8 * 16;
-	
+	const uint16_t* colorW0   = reinterpret_cast<uint16_t*>(arg->colorMLPWeightsAddr[0]);
+	const float*    colorB0   = reinterpret_cast<float*>   (arg->colorMLPBiasAddr[0]);
+	const uint16_t* colorW1   = reinterpret_cast<uint16_t*>(arg->colorMLPWeightsAddr[1]);
+	const float*    colorB1   = reinterpret_cast<float*>   (arg->colorMLPBiasAddr[1]);
+	const uint16_t* colorW2   = reinterpret_cast<uint16_t*>(arg->colorMLPWeightsAddr[2]);
+	const float*    colorB2   = reinterpret_cast<float*>   (arg->colorMLPBiasAddr[2]);
+
+	uint16_t* colorInput = reinterpret_cast<uint16_t*>(arg->colorInput) + (blockIdx.x * 8 * 64) + (threadIdx.x * 64);
+
+	float* rayPosEncoding     = reinterpret_cast<float*>(arg->rayPosEncodingPtr);
+	uint32_t* rowRayLookup    = reinterpret_cast<uint32_t*>(arg->rowRayLookupPtr);
+
+	uint32_t row = blockIdx.x * 8 + threadIdx.x;
+	uint32_t rayIndex = (row < totalRows) ? rowRayLookup[row] : 0;
+
 	// multiply input matrix by density layer 1
 	ctx::fragment_a   fragA;
 	ctx::fragment_b   fragB;
@@ -249,11 +347,19 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	}
 
 
-
-	// read it back
+	// set up color input matrix (8x64)
 	for (int i = 0; i < 16; i++) {
-		densityOutput[threadIdx.x * 16 + i] = densityL2Output[threadIdx.x * 16 + i] + densityB1[i];
+		colorInput[i] = fp32tofp16(densityL2Output[threadIdx.x * 16 + i] + densityB1[i]); // read the output and add bias to lat densy layer
 	}
+	for (int i = 0; i < 27; i++) {
+		colorInput[16 + i] = fp32tofp16(rayPosEncoding[rayIndex * 27 + i]);
+	}
+	for (int i = 43; i < 48; i++) {
+		colorInput[i] = 0;
+	}
+	
+
+
 }
 
 

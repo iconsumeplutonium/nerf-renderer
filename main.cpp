@@ -41,6 +41,18 @@ std::vector<uint16_t> readFp16FromFile(const std::string& fileName, size_t count
     return out;
 }
 
+std::vector<uint16_t> readPaddedfp16FromFile(const std::string& fileName, int oldRows, int oldCol, int paddedRows, int paddedCols) {
+	std::vector<uint16_t> raw = readFp16FromFile(fileName, oldRows * oldCol);
+	std::vector<uint16_t> padded(paddedRows * paddedCols, 0);
+	for (int r = 0; r < oldRows; r++) {
+        for (int c = 0; c < oldCol; c++) {
+            padded[r * paddedCols + c] = raw[r * oldCol + c];
+        }
+    }
+
+	return padded;
+}
+
 void readFromFile(std::string fileName, char* destination, std::streamsize amountToRead) {
 	std::ifstream file(fileName, std::ios::binary);
 	if (!file) {
@@ -146,12 +158,12 @@ int main() {
 	// density_MLP.0.bias (64,)
 	// density_MLP.2.weight (16, 64)   8x64 64x16 8x16
 	// density_MLP.2.bias (16,)
-	// color_MLP.0.weight (64, 43)
+	// color_MLP.0.weight (64, 43)   8x48  48x64 = 8x64
 	// color_MLP.0.bias (64,)
 	// color_MLP.2.weight (64, 64)
 	// color_MLP.2.bias (64,)
-	// color_MLP.4.weight (3, 64)
-	// color_MLP.4.bias (3,)
+	// color_MLP.4.weight (3, 64)    padded to 64x8
+	// color_MLP.4.bias (3,)         
 	// occpuancy is 128 by 128 by 128 bits, or 256kb
 	
 	#pragma region read from file
@@ -167,21 +179,23 @@ int main() {
 	readFromFile("./ngp/weights/density_MLP.0.bias.bin", reinterpret_cast<char*>(densityMLPBias[0].data()), (64) * sizeof(float));
 	readFromFile("./ngp/weights/density_MLP.2.bias.bin", reinterpret_cast<char*>(densityMLPBias[1].data()), (16) * sizeof(float));
 
-	// std::vector<std::vector<float>> colorMLPWeights(3);
-	// colorMLPWeights[0].resize(64 * 43);
-	// colorMLPWeights[1].resize(64 * 64);
-	// colorMLPWeights[2].resize(3 * 64);
+	std::vector<std::vector<uint16_t>> colorMLPWeights(3);
+	colorMLPWeights[0]/*.resize(64 * 43);*/ = readPaddedfp16FromFile("./ngp/weights/color_MLP.0.weight.bin", 64, 43, 64, 48);
+	colorMLPWeights[1]/*.resize(64 * 64);*/ = readFp16FromFile(      "./ngp/weights/color_MLP.2.weight.bin", 64 * 64);
+	colorMLPWeights[2]/*.resize(3 * 64);*/  = readPaddedfp16FromFile("./ngp/weights/color_MLP.4.weight.bin",  3, 64, 8, 64);
+
+
 	// readFromFile("./ngp/weights/color_MLP.0.weight.bin", reinterpret_cast<char*>(colorMLPWeights[0].data()), (64 * 43) * sizeof(float));
 	// readFromFile("./ngp/weights/color_MLP.2.weight.bin", reinterpret_cast<char*>(colorMLPWeights[1].data()), (64 * 64) * sizeof(float));
 	// readFromFile("./ngp/weights/color_MLP.4.weight.bin", reinterpret_cast<char*>(colorMLPWeights[2].data()), ( 3 * 64) * sizeof(float));
 	
-	// std::vector<std::vector<float>> colorMLPBias(3);
-	// colorMLPBias[0].resize(64);
-	// colorMLPBias[1].resize(64);
-	// colorMLPBias[2].resize(3 );
-	// readFromFile("./ngp/weights/color_MLP.0.bias.bin", reinterpret_cast<char*>(colorMLPBias[0].data()), (64) * sizeof(float));
-	// readFromFile("./ngp/weights/color_MLP.2.bias.bin", reinterpret_cast<char*>(colorMLPBias[1].data()), (64) * sizeof(float));
-	// readFromFile("./ngp/weights/color_MLP.4.bias.bin", reinterpret_cast<char*>(colorMLPBias[2].data()), ( 3) * sizeof(float));
+	std::vector<std::vector<float>> colorMLPBias(3);
+	colorMLPBias[0].resize(64);
+	colorMLPBias[1].resize(64);
+	colorMLPBias[2].resize(3 );
+	readFromFile("./ngp/weights/color_MLP.0.bias.bin", reinterpret_cast<char*>(colorMLPBias[0].data()), (64) * sizeof(float));
+	readFromFile("./ngp/weights/color_MLP.2.bias.bin", reinterpret_cast<char*>(colorMLPBias[1].data()), (64) * sizeof(float));
+	readFromFile("./ngp/weights/color_MLP.4.bias.bin", reinterpret_cast<char*>(colorMLPBias[2].data()), ( 3) * sizeof(float));
 	
 	// combine all 16 lookup tables into one big ass vector for simplicity
 	std::vector<float> lookupTables;
@@ -238,11 +252,19 @@ int main() {
 	vx_buffer_h occupancyBuffer = nullptr;
 	createBuffer(occupancyBuffer, occupancyBytes, &sampleKernelArgs.occupancyGrid);
 
+	vx_buffer_h rayPosEncodingBuffer = nullptr;
+	createEmptyBuffer(rayPosEncodingBuffer, sizeof(float) * 27, &sampleKernelArgs.rayPosEncodingPtr, VX_MEM_READ_WRITE);
+
+	vx_buffer_h rowRayLookupBuffer = nullptr;
+	createEmptyBuffer(rowRayLookupBuffer, sizeof(uint32_t) * numRays * SAMPLES_PER_RAY, &sampleKernelArgs.rowRayLookupPtr, VX_MEM_READ_WRITE);
+
 
 
 	tensor_kernel_arg_t tensorKernelArgs = {};
 	CHECK(vx_buffer_address(featureBuffer, &tensorKernelArgs.densityInput));
 	CHECK(vx_buffer_address(bufferOffset, &tensorKernelArgs.totalRowsAddr));
+	CHECK(vx_buffer_address(rayPosEncodingBuffer, &tensorKernelArgs.rayPosEncodingPtr));
+	CHECK(vx_buffer_address(rowRayLookupBuffer, &tensorKernelArgs.rowRayLookupPtr));
 
 
 	vx_buffer_h densityMLPWeightBuffers[2] = {nullptr};
@@ -251,27 +273,7 @@ int main() {
 		createBuffer(densityMLPWeightBuffers[i], densityMLPWeights[i], &tensorKernelArgs.densityMLPWeightsAddr[i]);
 		createBuffer(densityMLPBiasBuffers[i], densityMLPBias[i], &tensorKernelArgs.densityMLPBiasAddr[i]);
 	}
-	
-	// vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
-	// vx_buffer_h colorMLPBiasBuffers[3] = {nullptr};
-	// for (int i = 0; i < colorMLPWeights.size(); i++) {
-	// 	CHECK(vx_buffer_create(device, colorMLPWeights[i].size() * sizeof(float), VX_MEM_READ, &colorMLPWeightBuffers[i]));
-	// 	CHECK(vx_buffer_address(colorMLPWeightBuffers[i], &kernelArgs.colorMLPWeightsAddr[i]));
-	// 	CHECK(vx_enqueue_write(q, colorMLPWeightBuffers[i], 0, colorMLPWeights[i].data(), colorMLPWeights[i].size() * sizeof(float), 0, nullptr, nullptr));
 
-	// 	CHECK(vx_buffer_create(device, colorMLPBias[i].size() * sizeof(float), VX_MEM_READ, &colorMLPBiasBuffers[i]));
-	// 	CHECK(vx_buffer_address(colorMLPBiasBuffers[i], &kernelArgs.colorMLPBiasAddr[i]));
-	// 	CHECK(vx_enqueue_write(q, colorMLPBiasBuffers[i],   0, colorMLPBias[i].data(),    colorMLPBias[i].size() * sizeof(float),    0, nullptr, nullptr));
-	// }
-
-	// vx_buffer_h outputBuffer = nullptr;
-	// CHECK(vx_buffer_create(device, rays.size() * sizeof(float), VX_MEM_READ_WRITE, &outputBuffer));
-	// CHECK(vx_buffer_address(outputBuffer, &kernelArgs.colorOut));
-
-	// vx_buffer_h densityInputScratch = nullptr;
-	// CHECK(vx_buffer_create(device, grid[0] * 8 * 32 * sizeof(uint16_t), VX_MEM_READ_WRITE, &densityInputScratch));
-	// CHECK(vx_buffer_address(densityInputScratch, &kernelArgs.densityInputScratch));
-	
 	vx_buffer_h densityL1Output = nullptr;
 	createEmptyBuffer(densityL1Output, k2Grid[0] * 8 * 64 * sizeof(uint32_t), &tensorKernelArgs.densityL1Output, VX_MEM_READ_WRITE);
 	
@@ -283,6 +285,18 @@ int main() {
 
 	vx_buffer_h densityOutput = nullptr;
 	createEmptyBuffer(densityOutput, sizeof(float) * 16 * maxRowsMultipleOf8, &tensorKernelArgs.densityOutput, VX_MEM_READ_WRITE);
+	
+
+	vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
+	vx_buffer_h colorMLPBiasBuffers[3] = {nullptr};
+	for (int i = 0; i < colorMLPWeights.size(); i++) {
+		createBuffer(colorMLPWeightBuffers[i], colorMLPWeights[i], &tensorKernelArgs.colorMLPWeightsAddr[i], VX_MEM_READ);
+		createBuffer(colorMLPBiasBuffers[i],   colorMLPBias[i],    &tensorKernelArgs.colorMLPBiasAddr[i],    VX_MEM_READ);
+	}
+	
+	vx_buffer_h colorInputBuffer = nullptr;
+	createEmptyBuffer(colorInputBuffer, numRays * SAMPLES_PER_RAY * sizeof(uint16_t), &tensorKernelArgs.colorInput, VX_MEM_READ_WRITE);
+
 	#pragma endregion 
 
 

@@ -87,3 +87,24 @@ to tensorcoreify this, first, each thread writes its 32-vector into a scratch bu
 this 8x32 matrix and the 32x64 density matrix are then sent to the tensor core to be multiplied. This returns a 8x64 matrix, where each row `i` is thread `i`'s 64 element vector representing the output of its density layer 1 MLP. 
 
 each row reads back its row, adds the bias and does the relu, then writes it back to another buffer, producing an 8x64 matrix. this is multiplied by the second layer, which is 64x16, and the output is an 8x16 matrix. each row reads that back. 
+
+
+### kernel stuff
+
+kernel 1 is launched such that 1 thread = 1 ray. the output of this kernel is the feature matrix. Each ray has n sample points, and for each sample point, there is a 32-element vector for its hash encoding. so the feature matrix looks like:
+
+```
+row 0  <- ray 0, sample 0's 32-elem vector
+row 1  <- ray 0, sample 1's 32-elem vector
+row 2  <- ray 0, sample 2's 32-elem vector
+row 3  <- ray 1, sample 0's 32-elem vector
+row 4  <- ray 1, sample 1's 32-elem vector
+row 5  <- ray 2, sample 0's 32-elem vector
+row 6  <- ray 2, sample 1's 32-elem vector
+row 7  <- ray 2, sample 2's 32-elem vector
+row 8  <- ray 2, sample 3's 32-elem vector
+```
+
+(note: remember that not all n sample points are actually done per ray. ray 0 has 3 sample point sin the box, so it gets 3 rows. ray 1 only has 2 in the box, so it only has rows).
+
+kernel 2 is launched such that 1 thread = 1 row in that feature matrix. 

@@ -40,33 +40,38 @@ typedef struct {
 
 	uint64_t lookupTable;
 	uint64_t occupancyGrid;
-	uint64_t bufferOffset;
-	uint64_t featureBuffer;
+	uint64_t featureBuffer; // densityInput in tnesor kernel args. allocated for numRows * numSamplesPerRow (max possible size possible)
+	uint64_t bufferOffset;  // totalRowsAddr in the tensor kernel. this is the actual number of rows in the densityInput
+	
+	uint64_t rayPosEncodingPtr;
+	uint64_t rowRayLookupPtr;
 } sample_point_kernel_arg_t;
 
 typedef struct {
 	// uint32_t numRays;
 	// uint64_t rayBuffer;
 	// float camOrigin[3];
+
 	// this is just bufferOffset in the sample point kernel. needed here because...idk something to do with idx or osme shit
 	uint64_t totalRowsAddr; 
+	uint64_t rayPosEncodingPtr;
+	uint64_t rowRayLookupPtr;
 
 	uint64_t densityMLPWeightsAddr[2];
 	uint64_t densityMLPBiasAddr[2];
 
-	// uint64_t colorMLPWeightsAddr[3];
-	// uint64_t colorMLPBiasAddr[3];
-
-	// uint64_t colorOut;
-
-	// scratch buffers for the tensor core bullshit
 	uint64_t densityInput;
 	uint64_t densityL1Output;
 	uint64_t densityL2InputScratch;
 	uint64_t densityL2Output;
 	uint64_t densityOutput;
 
-	// uint64_t colorInput; // this is the densityL2Output + the bias, and the ray positional encoding
+
+	uint64_t colorMLPWeightsAddr[3];
+	uint64_t colorMLPBiasAddr[3];
+
+	uint64_t colorInput;
+
 } tensor_kernel_arg_t;
 
 #endif
