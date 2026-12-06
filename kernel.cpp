@@ -299,7 +299,7 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	float*    densityL1Output = reinterpret_cast<float*>   (arg->densityL1Output)       + blockIdx.x * 8 * 64;
 	uint16_t* densityL2Input  = reinterpret_cast<uint16_t*>(arg->densityL2InputScratch) + blockIdx.x * 8 * 64;
 	float*    densityL2Output = reinterpret_cast<float*>   (arg->densityL2Output)       + blockIdx.x * 8 * 16;
-	float*    densityOutput   = reinterpret_cast<float*>   (arg->densityOutput)         + blockIdx.x * 8 * 16;
+	// float*    densityOutput   = reinterpret_cast<float*>   (arg->densityOutput)         + blockIdx.x * 8 * 16;
 
 	const uint16_t* colorW0   = reinterpret_cast<uint16_t*>(arg->colorMLPWeightsAddr[0]);
 	const float*    colorB0   = reinterpret_cast<float*>   (arg->colorMLPBiasAddr[0]);
@@ -308,7 +308,10 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	const uint16_t* colorW2   = reinterpret_cast<uint16_t*>(arg->colorMLPWeightsAddr[2]);
 	const float*    colorB2   = reinterpret_cast<float*>   (arg->colorMLPBiasAddr[2]);
 
-	uint16_t* colorInput = reinterpret_cast<uint16_t*>(arg->colorInput) + (blockIdx.x * 8 * 64) + (threadIdx.x * 64);
+	uint16_t* colorInput      = reinterpret_cast<uint16_t*>(arg->colorInput) + (blockIdx.x * 8 * 64);
+	float*    colorBuf32      = reinterpret_cast<float*>   (arg->colorBuf32Ptr) + (blockIdx.x * 8 * 64);
+	uint16_t* colorBuf16      = reinterpret_cast<uint16_t*>(arg->colorBuf16Ptr) + (blockIdx.x * 8 * 64);
+	float*    colorOutput     = reinterpret_cast<float*>   (arg->colorOut);
 
 	float* rayPosEncoding     = reinterpret_cast<float*>(arg->rayPosEncodingPtr);
 	uint32_t* rowRayLookup    = reinterpret_cast<uint32_t*>(arg->rowRayLookupPtr);
@@ -349,17 +352,71 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 
 	// set up color input matrix (8x64)
 	for (int i = 0; i < 16; i++) {
-		colorInput[i] = fp32tofp16(densityL2Output[threadIdx.x * 16 + i] + densityB1[i]); // read the output and add bias to lat densy layer
+		colorInput[threadIdx.x * 64 + i] = fp32tofp16(densityL2Output[threadIdx.x * 16 + i] + densityB1[i]); // read the output and add bias to lat densy layer
 	}
 	for (int i = 0; i < 27; i++) {
-		colorInput[16 + i] = fp32tofp16(rayPosEncoding[rayIndex * 27 + i]);
+		colorInput[threadIdx.x * 64 + 16 + i] = fp32tofp16(rayPosEncoding[rayIndex * 27 + i]);
 	}
 	for (int i = 43; i < 48; i++) {
-		colorInput[i] = 0;
+		colorInput[threadIdx.x * 64 + i] = 0;
 	}
-	
 
+	vx_fence();
 
+	// color layer 0: (8x48 * 48x64)
+	for (size_t n = 0; n < 64; n += ctx::tileN) {
+		ctx::fill_fragment(fragC, 0);
+		for (size_t k = 0; k < 48; k += ctx::tileK) {
+			ctx::load_matrix_sync(fragA, colorInput + k, 64);
+			ctx::load_matrix_sync<vt::col_major>(fragB, colorW0 + n * 48 + k, 48);
+			ctx::mma_sync(fragC, fragA, fragB, fragC);
+		}
+		ctx::store_matrix_sync(colorBuf32 + n, fragC, 64);
+	}
+	vx_fence();
+	// add bias, do relu
+	for (int i = 0; i < 64; i++) {
+		colorBuf16[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(colorBuf32[threadIdx.x * 64 + i] + colorB0[i], 0.0f));
+	}
+	vx_fence();
+
+	// color layer 1 (8x64 * 64x64)
+	for (size_t n = 0; n < 64; n += ctx::tileN) {
+		ctx::fill_fragment(fragC, 0);
+		for (size_t k = 0; k < 64; k += ctx::tileK) {
+			ctx::load_matrix_sync(fragA, colorBuf16 + k, 64);
+			ctx::load_matrix_sync<vt::col_major>(fragB, colorW1 + n * 64 + k, 64);
+			ctx::mma_sync(fragC, fragA, fragB, fragC);
+		}
+		ctx::store_matrix_sync(colorBuf32 + n, fragC, 64);
+	}
+	vx_fence();
+
+	// relua nd bias
+	for (int i = 0; i < 64; i++) {
+		colorBuf16[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(colorBuf32[threadIdx.x * 64 + i] + colorB1[i], 0.0f));
+	}
+	vx_fence();
+
+	// color layer 2 (8x64 * 64x8)
+	for (size_t n = 0; n < 8; n += ctx::tileN) {
+		ctx::fill_fragment(fragC, 0);
+		for (size_t k = 0; k < 64; k += ctx::tileK) {
+			ctx::load_matrix_sync(fragA, colorBuf16 + k, 64);
+			ctx::load_matrix_sync<vt::col_major>(fragB, colorW2 + n * 64 + k, 64);
+			ctx::mma_sync(fragC, fragA, fragB, fragC);
+		}
+		ctx::store_matrix_sync(colorBuf32 + n, fragC, 8);
+	}
+	vx_fence();
+
+	// bias + sigmoid but only for the real rows and not the fake padded ones
+	if (row < totalRows) {
+		for (int c = 0; c < 3; c++) {
+			float x = colorBuf32[threadIdx.x * 8 + c] + colorB2[c];
+			colorOutput[row * 3 + c] = 1.0f / (1.0f + expf(-x));
+		}
+	}
 }
 
 

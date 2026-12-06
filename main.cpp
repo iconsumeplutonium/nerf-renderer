@@ -283,8 +283,8 @@ int main() {
 	vx_buffer_h densityL2Output = nullptr;
 	createEmptyBuffer(densityL2Output, k2Grid[0] * 8 * 16 * sizeof(uint32_t), &tensorKernelArgs.densityL2Output, VX_MEM_READ_WRITE);
 
-	vx_buffer_h densityOutput = nullptr;
-	createEmptyBuffer(densityOutput, sizeof(float) * 16 * maxRowsMultipleOf8, &tensorKernelArgs.densityOutput, VX_MEM_READ_WRITE);
+	// vx_buffer_h densityOutput = nullptr;
+	// createEmptyBuffer(densityOutput, sizeof(float) * 16 * maxRowsMultipleOf8, &tensorKernelArgs.densityOutput, VX_MEM_READ_WRITE);
 	
 
 	vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
@@ -296,6 +296,15 @@ int main() {
 	
 	vx_buffer_h colorInputBuffer = nullptr;
 	createEmptyBuffer(colorInputBuffer, numRays * SAMPLES_PER_RAY * sizeof(uint16_t), &tensorKernelArgs.colorInput, VX_MEM_READ_WRITE);
+
+	vx_buffer_h colorInputBufferFP32 = nullptr;
+	createEmptyBuffer(colorInputBufferFP32, k2Grid[0] * 8 * 64, &tensorKernelArgs.colorBuf32Ptr, VX_MEM_READ_WRITE);
+
+	vx_buffer_h colorInputBufferFP16 = nullptr;
+	createEmptyBuffer(colorInputBufferFP16, k2Grid[0] * 8 * 64, &tensorKernelArgs.colorBuf16Ptr, VX_MEM_READ_WRITE);
+
+	vx_buffer_h colorOutputBuffer = nullptr;
+	createEmptyBuffer(colorOutputBuffer, numRays * SAMPLES_PER_RAY * 3, &tensorKernelArgs.colorOut, VX_MEM_READ_WRITE);
 
 	#pragma endregion 
 

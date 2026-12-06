@@ -64,13 +64,16 @@ typedef struct {
 	uint64_t densityL1Output;
 	uint64_t densityL2InputScratch;
 	uint64_t densityL2Output;
-	uint64_t densityOutput;
+	// uint64_t densityOutput;
 
 
 	uint64_t colorMLPWeightsAddr[3];
 	uint64_t colorMLPBiasAddr[3];
 
 	uint64_t colorInput;
+	uint64_t colorBuf32Ptr;
+	uint64_t colorBuf16Ptr;
+	uint64_t colorOut;
 
 } tensor_kernel_arg_t;
 
