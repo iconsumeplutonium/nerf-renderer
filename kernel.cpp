@@ -5,7 +5,7 @@
 #include <vx_intrinsics.h>
 
 #ifndef VX_CFG_NUM_THREADS
-#define VX_CFG_NUM_THREADS 4
+#define VX_CFG_NUM_THREADS 8
 #endif
 
 #ifndef ITYPE
@@ -18,6 +18,7 @@
 
 namespace vt = vortex::tensor;
 using ctx = vt::wmma_context<VX_CFG_NUM_THREADS, vt::ITYPE, vt::OTYPE, false, 8, 0, vt::ldst_matrix_enabled>;
+static_assert(VX_CFG_NUM_THREADS == 8, "tensor kernel assumes 8 threads per warp");
 
 static constexpr uint32_t resolutions[16] = {16, 22, 30, 42, 58, 80, 111, 153, 212, 294, 406, 561, 776, 1072, 1482, 2048};
 
@@ -303,6 +304,7 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
 	uint32_t totalRows = *reinterpret_cast<uint32_t*>(arg->totalRowsAddr) / 32;
 	if (blockIdx.x * 8 >= totalRows) return;
+	vx_fence();
 
 	const uint16_t* densityW0 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[0]);
 	const uint16_t* densityW1 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[1]);
@@ -331,6 +333,7 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	uint32_t* rowRayLookup    = reinterpret_cast<uint32_t*>(arg->rowRayLookupPtr);
 
 	uint32_t row = blockIdx.x * 8 + threadIdx.x;
+	// colorOutput[row * 3] = 7000.0f + threadIdx.x;   // first line after `row` is computed
 	uint32_t rayIndex = (row < totalRows) ? rowRayLookup[row] : 0;
 
 	// multiply input matrix by density layer 1
@@ -481,24 +484,3 @@ __kernel void accumulation_kernel_main(accumulation_kernel_arg_t* __UNIFORM__ ar
 	colorOutput[idx * 3 + 1] = color.y;
 	colorOutput[idx * 3 + 2] = color.z;
 }
-
-
-		// // combine the density vector and positional encoding bullshit
-		
-		// // the actual density is in 0, 1-15 are other bullshit numbers it learns about the scene
-		// // its the ln of the density
-		// // float density = exp(densityOut[0]);
-		// float density = 1.0f;
-		// float alpha = 1.0f - exp(-density * step);
-		// float weight = accumulatedTransmittance * alpha;
-		// accumulatedTransmittance *= (1.0f - alpha);
-		// color = v3add(color, v3scale(predictedColor, weight));
-
-		// if (accumulatedTransmittance < 10e-4) break;
-
-	// vec3 backgroundBullshit = v3(accumulatedTransmittance, accumulatedTransmittance, accumulatedTransmittance);
-	// color = v3add(color, backgroundBullshit);
-
-	// colorOut[idx * 3 ] = color.x;
-	// colorOut[idx * 3 + 1] = color.y;
-	// colorOut[idx * 3 + 2] = color.z;

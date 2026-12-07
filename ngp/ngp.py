@@ -43,7 +43,7 @@ class NGP(torch.nn.Module):
         # create lookup tables with wierd pytorch syntax. 
         # use torch.rand values in [0, 1], then bring them into the range [-1, 1], then scale by 1e-4. apparently instant-ngp does this.
         # this wacky syntax lets it do it all in one go i guess
-        self.lookupTables: torch.nn.ParameterDict = torch.nn.ParameterDict(
+        self.lookup_tables: torch.nn.ParameterDict = torch.nn.ParameterDict(
             {str(i): torch.nn.Parameter((torch.rand((numRows, 2), device=device) * 2 - 1) * 1e-4) for i in range(len(gridResolutions))}
         )
 
@@ -135,7 +135,7 @@ class NGP(torch.nn.Module):
 
             # Lookup
             # (num points, 8 corner point indices, 2 features per corner), which is then reshaped into (num points, 2 features, 8 corner indices)
-            looked_up: Tensor = self.lookupTables[str(i)][h_x].transpose(-1, -2)
+            looked_up: Tensor = self.lookup_tables[str(i)][h_x].transpose(-1, -2)
 
             # reshape into (num points, 2 features, 2 z indices, 2 y indices, 2 x indices)
             volume: Tensor = looked_up.reshape((looked_up.shape[0], 2, 2, 2, 2))
@@ -179,7 +179,7 @@ def test(model: NGP, device: str, hn, hf, dataset, img_index, chunk_size=5, nb_b
         px_values.append(render_rays(model, ro, rd, near=hn, far=hf, bins=nb_bins).cpu())
     img = torch.cat(px_values).numpy().reshape(H, W, 3)
     img = (img.clip(0, 1) * 255.).astype(np.uint8)
-    Image.fromarray(img).save(f'novel_views/full_img_{img_index}.png')
+    Image.fromarray(img).save(f'ngp/novel_views/full_img_{img_index}.png')
 
 
 
@@ -293,7 +293,7 @@ if __name__ == "__main__":
         training_dataset = torch.from_numpy(np.load('training_data_800x800.pkl', allow_pickle=True))
         print("training loaded", tuple(training_dataset.shape))
     # Test set stays on disk as a memmap
-    testing_dataset: Tensor = np.load('testing_data_800x800.pkl', allow_pickle=True, mmap_mode='r')
+    testing_dataset: Tensor = np.load('../igp/testing_data_800x800.pkl', allow_pickle=True, mmap_mode='r')
     print("testing mapped", testing_dataset.shape)
 
     L = 16
@@ -305,13 +305,13 @@ if __name__ == "__main__":
     gridResolution = [int(np.floor(N_min * b ** l)) for l in range(L)]
     model: NGP = NGP(numRows, gridResolution, 4, device, 3)
     modelOptimizer: torch.optim.Adam = torch.optim.Adam(
-        [{"params": model.lookupTables.parameters(), "lr": 1e-2, "betas": (0.9, 0.99), "eps": 1e-15, "weight_decay": 0.},
+        [{"params": model.lookup_tables.parameters(), "lr": 1e-2, "betas": (0.9, 0.99), "eps": 1e-15, "weight_decay": 0.},
          {"params": model.density_MLP.parameters(), "lr": 1e-2, "betas": (0.9, 0.99), "eps": 1e-15, "weight_decay": 10 ** -6},
          {"params": model.color_MLP.parameters(), "lr": 1e-2, "betas": (0.9, 0.99), "eps": 1e-15, "weight_decay": 10 ** -6}])
 
     if SKIP_TRAIN:
         print("loading ngp_weights.pt")
-        model.load_state_dict(torch.load('ngp_weights.pt', map_location=device))
+        model.load_state_dict(torch.load('../igp/ngp_weights.pt', map_location=device))
     else:
         print("starting training")
         train(model, modelOptimizer, training_dataset, epochs=1, device=device, hn=HN, hf=HF, bins=NB_BINS, batchSize=BATCH_SIZE, maxSteps=MAX_STEPS)
@@ -322,5 +322,6 @@ if __name__ == "__main__":
     # for img_index in tqdm(range(TEST_IMAGES)):
     #     test(model, device, HN, HF, testing_dataset, img_index, chunk_size=TEST_CHUNK_ROWS, nb_bins=NB_BINS, H=H, W=W)
     #     torch.cuda.empty_cache()   # release cached VRAM between images
-    test(model, device, HN, HF, testing_dataset, 30, chunk_size=TEST_CHUNK_ROWS, nb_bins=NB_BINS, H=H, W=W)
+    print("testing")
+    test(model, device, HN, HF, testing_dataset, 0, chunk_size=TEST_CHUNK_ROWS, nb_bins=NB_BINS, H=H, W=W)
     print("done: see novel_views/")

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <chrono>
+#include <algorithm>
 
 #define CHECK(expr) do { \
     vx_result_t _r = (expr); \
@@ -130,7 +131,7 @@ int main() {
 	// }
 
 	// read 32 by 32 rays in the center of ht eimage
-	const int PATCH = 4;
+	const int PATCH = 32;
 	const int numRaysToRender = PATCH * PATCH;
 	rays.resize(numRaysToRender * 3);
 	readRaysFromFile(testingData, PATCH, rays);
@@ -184,11 +185,6 @@ int main() {
 	colorMLPWeights[1]/*.resize(64 * 64);*/ = readFp16FromFile(      "./ngp/weights/color_MLP.2.weight.bin", 64 * 64);
 	colorMLPWeights[2]/*.resize(3 * 64);*/  = readPaddedfp16FromFile("./ngp/weights/color_MLP.4.weight.bin",  3, 64, 8, 64);
 
-
-	// readFromFile("./ngp/weights/color_MLP.0.weight.bin", reinterpret_cast<char*>(colorMLPWeights[0].data()), (64 * 43) * sizeof(float));
-	// readFromFile("./ngp/weights/color_MLP.2.weight.bin", reinterpret_cast<char*>(colorMLPWeights[1].data()), (64 * 64) * sizeof(float));
-	// readFromFile("./ngp/weights/color_MLP.4.weight.bin", reinterpret_cast<char*>(colorMLPWeights[2].data()), ( 3 * 64) * sizeof(float));
-	
 	std::vector<std::vector<float>> colorMLPBias(3);
 	colorMLPBias[0].resize(64);
 	colorMLPBias[1].resize(64);
@@ -217,9 +213,10 @@ int main() {
 
 
 	// need 8 threads per block because something to do with the fact that the tensor's mxn nxk is 8x8 and 8x16 or something idk
-	uint32_t numBlocks = (numRays + 63) / 64;
-	uint32_t k1Block[1] = {64};
+	uint32_t numBlocks = (numRays + 31) / 32;
+	uint32_t k1Block[1] = {32};
 	uint32_t k1Grid[1]  = {numBlocks};
+	CHECK(vx_device_max_occupancy_grid(device, 1, &numRays, &k1Block[0], &k1Grid[0]));
 	std::cout << "kernel 1: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
 	
 	uint32_t maxRows = numRays * SAMPLES_PER_RAY; // worst case if every sample is in the box
@@ -281,14 +278,19 @@ int main() {
 		createBuffer(densityMLPBiasBuffers[i], densityMLPBias[i], &tensorKernelArgs.densityMLPBiasAddr[i]);
 	}
 
+	// std::vector<float> sentinel(k2Grid[0] * 8 * 64, 12345.0f);
+
 	vx_buffer_h densityL1Output = nullptr;
 	createEmptyBuffer(densityL1Output, k2Grid[0] * 8 * 64 * sizeof(uint32_t), &tensorKernelArgs.densityL1Output, VX_MEM_READ_WRITE);
+	// CHECK(vx_enqueue_write(q, densityL1Output, 0, sentinel.data(), sentinel.size() * sizeof(float), 0, nullptr, nullptr));
+	// sentinel.resize(k2Grid[0] * 8 * 16);
 	
 	vx_buffer_h densityL2InputScratch = nullptr;
 	createEmptyBuffer(densityL2InputScratch, k2Grid[0] * 8 * 64 * sizeof(uint16_t), &tensorKernelArgs.densityL2InputScratch, VX_MEM_READ_WRITE);
-
+	
 	vx_buffer_h densityL2Output = nullptr;
 	createEmptyBuffer(densityL2Output, k2Grid[0] * 8 * 16 * sizeof(uint32_t), &tensorKernelArgs.densityL2Output, VX_MEM_READ_WRITE);
+	// CHECK(vx_enqueue_write(q, densityL2Output, 0, sentinel.data(), sentinel.size() * sizeof(float), 0, nullptr, nullptr));
 
 	vx_buffer_h densityOutput = nullptr;
 	createEmptyBuffer(densityOutput, sizeof(float) * 16 * maxRowsMultipleOf8, &tensorKernelArgs.densityOutput, VX_MEM_READ_WRITE);
@@ -372,38 +374,44 @@ int main() {
 	vx_event_h read_ev2 = nullptr;
 	vx_event_h read_ev3 = nullptr;
 	vx_event_h read_ev4 = nullptr;
+	vx_event_h read_ev5 = nullptr;
 	std::cout << "launching kernels" << std::endl;
 	uint32_t counterRaw = 0;
 	std::vector<float> colorReadback(3 * numRays); 
-	std::vector<float> densityReadback(16 * (size_t)maxRowsMultipleOf8); 
-	std::vector<float> colorMLPReadback(3 * (size_t)maxRowsMultipleOf8); 
 
 	auto start = std::chrono::system_clock::now();
     CHECK(vx_enqueue_launch(q, &sampleKernelLaunchInfo,       0, nullptr,        &k1LaunchEvent));
     CHECK(vx_enqueue_launch(q, &tensorKernelLaunchInfo,       1, &k1LaunchEvent, &k2LaunchEvent));
     CHECK(vx_enqueue_launch(q, &accumulationKernelLaunchInfo, 1, &k2LaunchEvent, &k3LaunchEvent));
 
-    // CHECK(vx_enqueue_read(q, colorReadback.data(), densityOutput, 0, colorReadback.size() * sizeof(float), 1, &k3LaunchEvent, &read_ev));
-	CHECK(vx_enqueue_read(q, &counterRaw,             bufferOffset,     0, sizeof(uint32_t),                             1, &k3LaunchEvent, &read_ev));
-	CHECK(vx_enqueue_read(q, densityReadback.data(),  densityOutput,    0, densityReadback.size()    * sizeof(float),    1, &k3LaunchEvent, &read_ev2));
-	CHECK(vx_enqueue_read(q, colorMLPReadback.data(), colorOutputBuffer,0, colorMLPReadback.size()   * sizeof(float),    1, &k3LaunchEvent, &read_ev3));
-	CHECK(vx_enqueue_read(q, colorReadback.data(),    finalColorBuffer, 0, colorReadback.size() * sizeof(float),         1, &k3LaunchEvent, &read_ev4));
+    CHECK(vx_enqueue_read(q, colorReadback.data(), finalColorBuffer, 0, colorReadback.size() * sizeof(float), 1, &k3LaunchEvent, &read_ev));
+	
 
     CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
-    CHECK(vx_event_wait_value(read_ev2, 1, VX_TIMEOUT_INFINITE));
-    CHECK(vx_event_wait_value(read_ev3, 1, VX_TIMEOUT_INFINITE));
-    CHECK(vx_event_wait_value(read_ev4, 1, VX_TIMEOUT_INFINITE));
 	auto end = std::chrono::system_clock::now();
 	std::chrono::duration<double> elapsed = end - start;
 	std::cout << elapsed.count() << std::endl;
 
-	std::cout << "colors read back from program:" << std::endl; 
-	for (int i = 0; i < colorReadback.size(); i += 3) {
-		std::cout << colorReadback[i] << ", " << colorReadback[i+1] << ", " << colorReadback[i+2] << std::endl;
-	}
-	std::cout << "--------------" << std::endl; 
+	// std::cout << "colors read back from program:" << std::endl; 
+	// for (int i = 0; i < colorReadback.size(); i += 3) {
+	// 	std::cout << colorReadback[i] << ", " << colorReadback[i+1] << ", " << colorReadback[i+2] << std::endl;
+	// }
+	// std::cout << "--------------" << std::endl; 
 
-  
+    const int outW = PATCH, outH = PATCH;
+    std::ofstream img("render3.ppm", std::ios::binary);
+    img << "P6\n" << outW << " " << outH << "\n255\n";
+    for (int y = 0; y < outH; y++) {
+        for (int x = 0; x < outW; x++) {
+            size_t ray = (size_t)y * PATCH + x;
+            for (int c = 0; c < 3; c++) {
+                float v = std::clamp(colorReadback[ray * 3 + c], 0.0f, 1.0f);
+                unsigned char b = (unsigned char)(v * 255.0f + 0.5f);
+                img.write(reinterpret_cast<char*>(&b), 1);
+            }
+        }
+	}
+
     vx_event_release(read_ev);
     vx_event_release(k1LaunchEvent);
     vx_event_release(k2LaunchEvent);
