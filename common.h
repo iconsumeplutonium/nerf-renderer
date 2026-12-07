@@ -6,6 +6,14 @@
 #endif
 #include <cmath>
 
+const int WIDTH = 800;
+const int HEIGHT = 800;
+const int NUM_ROWS = WIDTH * HEIGHT;
+const int SAMPLES_PER_RAY = 16;
+
+const int HASH_TABLE_SIZE = 524288;
+const int FEATURES_PER_LOOKUP = 2;
+
 // borrowed from the rt_raycast test's common.h
 typedef struct vec3 {
 	float x, y, z;

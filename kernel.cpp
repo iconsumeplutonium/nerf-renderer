@@ -8,16 +8,9 @@
 #define VX_CFG_NUM_THREADS 8
 #endif
 
-#ifndef ITYPE
-#define ITYPE fp16
-#endif
-
-#ifndef OTYPE
-#define OTYPE fp32
-#endif
 
 namespace vt = vortex::tensor;
-using ctx = vt::wmma_context<VX_CFG_NUM_THREADS, vt::ITYPE, vt::OTYPE, false, 8, 0, vt::ldst_matrix_enabled>;
+using ctx = vt::wmma_context<VX_CFG_NUM_THREADS, vt::fp16, vt::fp32, false, 8, 0, vt::ldst_matrix_enabled>;
 static_assert(VX_CFG_NUM_THREADS == 8, "tensor kernel assumes 8 threads per warp");
 
 static constexpr uint32_t resolutions[16] = {16, 22, 30, 42, 58, 80, 111, 153, 212, 294, 406, 561, 776, 1072, 1482, 2048};
@@ -33,8 +26,7 @@ static constexpr uint32_t resolutions[16] = {16, 22, 30, 42, 58, 80, 111, 153, 2
 
 const float near = 2.0f;
 const float far = 6.0f;
-const int numSamples = 16;
-const float step = (far - near) / (float) numSamples;
+const float step = (far - near) / (float) SAMPLES_PER_RAY;
 
 // called that because otherwise this shit gets confused between this function and std::lerp
 inline float myLerp(float a, float b, float p) {
@@ -124,8 +116,9 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 	}
 
 
+	// thi loop first counts up how many samples are in the box for htis ray, so we can claim that much space int he buffre
 	int numSamplesInBox = 0;
-	for (int sampleNum = 0; sampleNum < numSamples; sampleNum++) {
+	for (int sampleNum = 0; sampleNum < SAMPLES_PER_RAY; sampleNum++) {
 		float t = near + (sampleNum * step + (step / 2.0f));
 		vec3 samplePoint = v3add(origin, v3scale(direction, t));
 
@@ -185,9 +178,10 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 	t2 = 64
 	t1 = 192
 
-	Each thread can write its sample features in those offsets.
+	Each thread can write its sample features starting from those offsets
 	
-	Next, each thread needs to indicate which row of the matrix corresponds to which ray. At the moment the matrix looks like this
+	The kernel after this one, the tensor kernel, maps 1 thread per row. So each thread 
+	needs to indicate which row of the matrix corresponds to which ray. At the moment the matrix looks like this
 	---------------------------------------
 	row 0: ray 0, sample 0's 32-elem vector
 	row 1: ray 0, sample 1's 32-elem vector
@@ -224,22 +218,32 @@ __kernel void samplePointKernel(sample_point_kernel_arg_t* __UNIFORM__ arg) {
 		rowRayLookup[bufferOffset / 32 + i] = idx;
 	}
 
+	/*
+	whatever order in which the threads here write to memory is the same order that each thread's sample points's predicted density and color will be 
+	so when kernel 3 does the accumulation, it needs to know, for a ray i, where is that ray's density and color
+	so we need to store that in these buffers. 
+	going back to the last eample, 
+	t0 = 0   / 32 = 0
+	t2 = 64  / 32 = 2
+	t1 = 192 / 32 = 6
+
+	so rayToSampleOffset[2] = 2, and rayToNumSamples[2] = 4, which means Ray 2 is offset by 2 in the buffers, and has 4 sample points.
+	*/
 	rayToSampleOffset[idx] = bufferOffset / 32;
 	rayToNumSamples[idx]   = numSamplesInBox;
 
 	int row = 0; // like sampleNum, but only counts pointsin the box
-	for (int sampleNum = 0; sampleNum < numSamples; sampleNum++) {
+	for (int sampleNum = 0; sampleNum < SAMPLES_PER_RAY; sampleNum++) {
 		// the middle of each interval
 		// 2 (near plane)                                                                 6 (far plane)
 		//        |----------|----------|----------|----------|----------|----------|----------|
 		//             ^          ^          ^
 		// first sample offset    all subsequent steps are 1 full step away.
-		// by half a step
+		// the first step is offset by half a step
 		// -----
 		// thus, sampleNum*step gets the start of the interval, then you offset by half a step. 
 		// then you add near, so that it starts at the near plane, and goes to the far plane
 		float t = near + (sampleNum * step + (step / 2.0f));
-		// float t = tclose + (sampleNum * step + (step / 2.0f));
 		vec3 samplePoint = v3add(origin, v3scale(direction, t));
 
 		// check if it sin the box
@@ -456,11 +460,11 @@ __kernel void accumulation_kernel_main(accumulation_kernel_arg_t* __UNIFORM__ ar
 	float* colorOutput                 = reinterpret_cast<float*>(arg->colorOut);
 
 	int offsetInBuffer = rayToSampleOffset[idx];
-	int numSamples = rayToNumSamples[idx];
+	int numSamplesForThisRay = rayToNumSamples[idx];
 	float accumulatedTransmittance = 1.0f;
 	vec3 color = v3(0.0f, 0.0f, 0.0f);
 
-	for (int i = 0; i < numSamples; i++) {
+	for (int i = 0; i < numSamplesForThisRay; i++) {
 		float density = expf(densityBuffer[(offsetInBuffer * 16) + (i * 16)]);
 		float alpha = 1.0f - expf(-density * step);
 		float weight = accumulatedTransmittance * alpha;

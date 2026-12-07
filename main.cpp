@@ -2,12 +2,10 @@
 #include <vortex2.h>
 #include "common.h"
 
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
-#include <unistd.h>
 #include <vector>
 #include <cstdlib>
 #include <cstring>
@@ -64,13 +62,8 @@ void readFromFile(std::string fileName, char* destination, std::streamsize amoun
 	file.close();
 }
 
-const int WIDTH = 800;
-const int HEIGHT = 800;
-const int NUM_ROWS = WIDTH * HEIGHT;
+
 const int FLOATS_PER_ROW = 9;
-
-const int SAMPLES_PER_RAY = 16;
-
 void readRaysFromFile(std::ifstream& testingData, int PATCH, std::vector<float>& rays) {
 	const int x0 = (WIDTH  - PATCH) / 2;
 	const int y0 = (HEIGHT - PATCH) / 2;
@@ -132,11 +125,9 @@ int main() {
 
 	// read 32 by 32 rays in the center of ht eimage
 	const int PATCH = 32;
-	const int numRaysToRender = PATCH * PATCH;
-	rays.resize(numRaysToRender * 3);
+	rays.resize(PATCH * PATCH * 3);
 	readRaysFromFile(testingData, PATCH, rays);
 	testingData.close();
-	std::cout << rays.size() << std::endl;
 	const uint32_t numRays = rays.size() / 3;
 	
 	
@@ -154,9 +145,9 @@ int main() {
 	readFromFile("./ngp/weights/density_MLP.2.bias.bin", reinterpret_cast<char*>(densityMLPBias[1].data()), (16) * sizeof(float));
 
 	std::vector<std::vector<uint16_t>> colorMLPWeights(3);
-	colorMLPWeights[0]/*.resize(64 * 43);*/ = readPaddedfp16FromFile("./ngp/weights/color_MLP.0.weight.bin", 64, 43, 64, 48);
-	colorMLPWeights[1]/*.resize(64 * 64);*/ = readFp16FromFile(      "./ngp/weights/color_MLP.2.weight.bin", 64 * 64);
-	colorMLPWeights[2]/*.resize(3 * 64);*/  = readPaddedfp16FromFile("./ngp/weights/color_MLP.4.weight.bin",  3, 64, 8, 64);
+	colorMLPWeights[0] = readPaddedfp16FromFile("./ngp/weights/color_MLP.0.weight.bin", 64, 43, 64, 48);
+	colorMLPWeights[1] = readFp16FromFile(      "./ngp/weights/color_MLP.2.weight.bin", 64 * 64);
+	colorMLPWeights[2] = readPaddedfp16FromFile("./ngp/weights/color_MLP.4.weight.bin",  3, 64, 8, 64);
 
 	std::vector<std::vector<float>> colorMLPBias(3);
 	colorMLPBias[0].resize(64);
@@ -168,9 +159,6 @@ int main() {
 	
 	// combine all 16 lookup tables into one big ass vector for simplicity
 	std::vector<float> lookupTables;
-	const int HASH_TABLE_SIZE = 524288;
-	const int FEATURES_PER_LOOKUP = 2;
-
 	const int VALUES_PER_TABLE = HASH_TABLE_SIZE * FEATURES_PER_LOOKUP;
 	lookupTables.resize(VALUES_PER_TABLE * 16);
 	for (int i = 0; i < (int) 16; i++) {
@@ -185,19 +173,19 @@ int main() {
 
 
 
-	uint32_t numBlocks = (numRays + 31) / 32;
-	uint32_t k1Block[1] = {32};
-	uint32_t k1Grid[1]  = {numBlocks};
+	uint32_t k1Block[1];
+	uint32_t k1Grid[1];
 	CHECK(vx_device_max_occupancy_grid(device, 1, &numRays, &k1Block[0], &k1Grid[0]));
-	std::cout << "kernel 1: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
 	
 	// need 8 threads per block because something to do with the fact that the tensor's mxn nxk is 8x8 and 8x16 or something idk
 	uint32_t maxPossibleRowsMult8 = ((numRays * SAMPLES_PER_RAY + 7) / 8) * 8;
 	uint32_t k2Block[1] = {8};
 	uint32_t k2Grid[1]  = {maxPossibleRowsMult8 / 8};
-	std::cout << "kernel 2: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
 	
 	// kernel 3 is also 1 thread per ray so just reuse kernel 1's block/gird size lole
+
+	std::cout << "kernel 1: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
+	std::cout << "kernel 2: " <<  k2Grid[0] << ", " << k2Block[0] << std::endl;
 	std::cout << "kernel 3: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
 
 
@@ -290,6 +278,7 @@ int main() {
 	#pragma endregion 
 
 
+	#pragma region accumulation kernel bullshit
 	accumulation_kernel_arg_t accumulationArgs = {};
 	accumulationArgs.numRays = numRays;
 	CHECK(vx_buffer_address(densityOutput, &accumulationArgs.densityMLPOutputPtr));
@@ -299,7 +288,7 @@ int main() {
 
 	vx_buffer_h finalColorBuffer = nullptr;
 	createEmptyBuffer(finalColorBuffer, sizeof(float) * 3 * numRays, &accumulationArgs.colorOut, VX_MEM_READ_WRITE);
-
+	#pragma endregion
 
 
 	vx_module_h module_ = nullptr;
@@ -345,20 +334,20 @@ int main() {
     vx_event_h k3LaunchEvent = nullptr;
 	vx_event_h read_ev = nullptr;
 	std::cout << "launching kernels" << std::endl;
-	std::vector<float> colorReadback(3 * numRays); 
-
+	
 	auto start = std::chrono::system_clock::now();
     CHECK(vx_enqueue_launch(q, &sampleKernelLaunchInfo,       0, nullptr,        &k1LaunchEvent));
     CHECK(vx_enqueue_launch(q, &tensorKernelLaunchInfo,       1, &k1LaunchEvent, &k2LaunchEvent));
     CHECK(vx_enqueue_launch(q, &accumulationKernelLaunchInfo, 1, &k2LaunchEvent, &k3LaunchEvent));
-
+	
+	std::vector<float> colorReadback(3 * numRays);
     CHECK(vx_enqueue_read(q, colorReadback.data(), finalColorBuffer, 0, colorReadback.size() * sizeof(float), 1, &k3LaunchEvent, &read_ev));
+    CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
 	
 
-    CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
 	auto end = std::chrono::system_clock::now();
 	std::chrono::duration<double> elapsed = end - start;
-	std::cout << elapsed.count() << std::endl;
+	std::cout << "took " << elapsed.count() << " seconds" << std::endl;
 
 
     const int outW = PATCH, outH = PATCH;
