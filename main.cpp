@@ -139,33 +139,6 @@ int main() {
 	std::cout << rays.size() << std::endl;
 	const uint32_t numRays = rays.size() / 3;
 	
-	// lookup_tables.0 (524288, 2)
-	// lookup_tables.1 (524288, 2)
-	// lookup_tables.10 (524288, 2)
-	// lookup_tables.11 (524288, 2)
-	// lookup_tables.12 (524288, 2)
-	// lookup_tables.13 (524288, 2)
-	// lookup_tables.14 (524288, 2)
-	// lookup_tables.15 (524288, 2)
-	// lookup_tables.2 (524288, 2)
-	// lookup_tables.3 (524288, 2)
-	// lookup_tables.4 (524288, 2)
-	// lookup_tables.5 (524288, 2)
-	// lookup_tables.6 (524288, 2)
-	// lookup_tables.7 (524288, 2)
-	// lookup_tables.8 (524288, 2)
-	// lookup_tables.9 (524288, 2)
-	// density_MLP.0.weight (64, 32)  8x32 32x64 = 8x64
-	// density_MLP.0.bias (64,)
-	// density_MLP.2.weight (16, 64)   8x64 64x16 8x16
-	// density_MLP.2.bias (16,)
-	// color_MLP.0.weight (64, 43)   8x48  48x64 = 8x64
-	// color_MLP.0.bias (64,)
-	// color_MLP.2.weight (64, 64)
-	// color_MLP.2.bias (64,)
-	// color_MLP.4.weight (3, 64)    padded to 64x8
-	// color_MLP.4.bias (3,)         
-	// occpuancy is 128 by 128 by 128 bits, or 256kb
 	
 	#pragma region read from file
 	const int occupancySize = (128 * 128 * 128) / 8;
@@ -212,27 +185,27 @@ int main() {
 
 
 
-	// need 8 threads per block because something to do with the fact that the tensor's mxn nxk is 8x8 and 8x16 or something idk
 	uint32_t numBlocks = (numRays + 31) / 32;
 	uint32_t k1Block[1] = {32};
 	uint32_t k1Grid[1]  = {numBlocks};
 	CHECK(vx_device_max_occupancy_grid(device, 1, &numRays, &k1Block[0], &k1Grid[0]));
 	std::cout << "kernel 1: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
 	
-	uint32_t maxRows = numRays * SAMPLES_PER_RAY; // worst case if every sample is in the box
-	uint32_t maxRowsMultipleOf8 = ((maxRows + 7) / 8) * 8; // round up to a multiple of 8
+	// need 8 threads per block because something to do with the fact that the tensor's mxn nxk is 8x8 and 8x16 or something idk
+	uint32_t maxPossibleRowsMult8 = ((numRays * SAMPLES_PER_RAY + 7) / 8) * 8;
 	uint32_t k2Block[1] = {8};
-	uint32_t k2Grid[1]  = {(uint32_t)(maxRowsMultipleOf8 / 8)};
+	uint32_t k2Grid[1]  = {maxPossibleRowsMult8 / 8};
 	std::cout << "kernel 2: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
 	
+	// kernel 3 is also 1 thread per ray so just reuse kernel 1's block/gird size lole
 	std::cout << "kernel 3: " <<  k1Grid[0] << ", " << k1Block[0] << std::endl;
 
+
+	#pragma region sample kernel bullshit
 	sample_point_kernel_arg_t sampleKernelArgs {};
 	sampleKernelArgs.numRays = numRays;
 	std::copy(camOrigin.begin(), camOrigin.end(), sampleKernelArgs.camOrigin);
 	
-	
-	#pragma region set up all the buffers and shit
 	vx_buffer_h rayBuffer = nullptr;
 	createBuffer(rayBuffer, rays, &sampleKernelArgs.rayBuffer);
 		
@@ -261,10 +234,10 @@ int main() {
 	
 	vx_buffer_h rayToNumSamplesBuffer = nullptr;
 	createEmptyBuffer(rayToNumSamplesBuffer, sizeof(uint32_t) * numRays, &sampleKernelArgs.rayToNumSamplesPtr, VX_MEM_READ_WRITE);
+	#pragma endregion
 
 
-
-
+	#pragma region tensor kernel bullshit
 	tensor_kernel_arg_t tensorKernelArgs = {};
 	CHECK(vx_buffer_address(featureBuffer, &tensorKernelArgs.densityInput));
 	CHECK(vx_buffer_address(bufferOffset, &tensorKernelArgs.totalRowsAddr));
@@ -293,7 +266,7 @@ int main() {
 	// CHECK(vx_enqueue_write(q, densityL2Output, 0, sentinel.data(), sentinel.size() * sizeof(float), 0, nullptr, nullptr));
 
 	vx_buffer_h densityOutput = nullptr;
-	createEmptyBuffer(densityOutput, sizeof(float) * 16 * maxRowsMultipleOf8, &tensorKernelArgs.densityOutput, VX_MEM_READ_WRITE);
+	createEmptyBuffer(densityOutput, sizeof(float) * 16 * maxPossibleRowsMult8, &tensorKernelArgs.densityOutput, VX_MEM_READ_WRITE);
 	
 
 	vx_buffer_h colorMLPWeightBuffers[3] = {nullptr};
@@ -313,9 +286,9 @@ int main() {
 	createEmptyBuffer(colorInputBufferFP16, k2Grid[0] * 8 * 64 * sizeof(float), &tensorKernelArgs.colorBuf16Ptr, VX_MEM_READ_WRITE);
 
 	vx_buffer_h colorOutputBuffer = nullptr;
-	createEmptyBuffer(colorOutputBuffer, sizeof(float) * 3 * maxRowsMultipleOf8, &tensorKernelArgs.colorOut, VX_MEM_READ_WRITE);
-
+	createEmptyBuffer(colorOutputBuffer, sizeof(float) * 3 * maxPossibleRowsMult8, &tensorKernelArgs.colorOut, VX_MEM_READ_WRITE);
 	#pragma endregion 
+
 
 	accumulation_kernel_arg_t accumulationArgs = {};
 	accumulationArgs.numRays = numRays;
@@ -371,12 +344,7 @@ int main() {
     vx_event_h k2LaunchEvent = nullptr;
     vx_event_h k3LaunchEvent = nullptr;
 	vx_event_h read_ev = nullptr;
-	vx_event_h read_ev2 = nullptr;
-	vx_event_h read_ev3 = nullptr;
-	vx_event_h read_ev4 = nullptr;
-	vx_event_h read_ev5 = nullptr;
 	std::cout << "launching kernels" << std::endl;
-	uint32_t counterRaw = 0;
 	std::vector<float> colorReadback(3 * numRays); 
 
 	auto start = std::chrono::system_clock::now();
@@ -392,11 +360,6 @@ int main() {
 	std::chrono::duration<double> elapsed = end - start;
 	std::cout << elapsed.count() << std::endl;
 
-	// std::cout << "colors read back from program:" << std::endl; 
-	// for (int i = 0; i < colorReadback.size(); i += 3) {
-	// 	std::cout << colorReadback[i] << ", " << colorReadback[i+1] << ", " << colorReadback[i+2] << std::endl;
-	// }
-	// std::cout << "--------------" << std::endl; 
 
     const int outW = PATCH, outH = PATCH;
     std::ofstream img("render3.ppm", std::ios::binary);

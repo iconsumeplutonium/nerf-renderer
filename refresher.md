@@ -106,3 +106,37 @@ row 8  <- ray 2, sample 3's 32-elem vector
 (note: remember that not all n sample points are actually done per ray. ray 0 has 3 sample point sin the box, so it gets 3 rows. ray 1 only has 2 in the box, so it only has rows).
 
 kernel 2 is launched such that 1 thread = 1 row in that feature matrix. 
+
+
+
+
+
+
+
+* lookup_tables.0 (524288, 2)
+* lookup_tables.1 (524288, 2)
+* lookup_tables.10 (524288, 2)
+* lookup_tables.11 (524288, 2)
+* lookup_tables.12 (524288, 2)
+* lookup_tables.13 (524288, 2)
+* lookup_tables.14 (524288, 2)
+* lookup_tables.15 (524288, 2)
+* lookup_tables.2 (524288, 2)
+* lookup_tables.3 (524288, 2)
+* lookup_tables.4 (524288, 2)
+* lookup_tables.5 (524288, 2)
+* lookup_tables.6 (524288, 2)
+* lookup_tables.7 (524288, 2)
+* lookup_tables.8 (524288, 2)
+* lookup_tables.9 (524288, 2)
+* density_MLP.0.weight (64, 32)  8x32 32x64 = 8x64
+* density_MLP.0.bias (64,)
+* density_MLP.2.weight (16, 64)   8x64 64x16 8x16
+* density_MLP.2.bias (16,)
+* color_MLP.0.weight (64, 43)   8x48  48x64 = 8x64
+* color_MLP.0.bias (64,)
+* color_MLP.2.weight (64, 64)
+* color_MLP.2.bias (64,)
+* color_MLP.4.weight (3, 64)    padded to 64x8
+* color_MLP.4.bias (3,)         
+* occpuancy is 128 by 128 by 128 bits, or 256kb
