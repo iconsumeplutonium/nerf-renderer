@@ -97,24 +97,27 @@ void createEmptyBuffer(vx_buffer_h& buffer, uint64_t size, uint64_t* kernelArgsP
 
 
 
-// usage: ./nerf [--no-pipeline] [--no-gc] [--batch N] [--rpt N]
+// usage: ./nerf [--no-pipeline] [--no-gc] [--fused] [--batch N] [--rpt N]
+//   --fused       : one fused launch, encoder warps and MLP warps overlap inside it (no grid cache, ignores --batch/--rpt)
 //   --no-pipeline : encode everything, then run the whole MLP (the original serialized flow), all on one queue
 //   --no-gc       : no grid cache for the coarse levels
 //   --batch N     : rows per batch (multiple of 8, default 1024 = NeuRex-Edge)
 //   --rpt N       : rows per encode thread (1..8, default 8). the grid cache can only hit across rows of the same thread
 int main(int argc, char** argv) {
-	bool usePipeline = true, useGridCache = true;
+	bool usePipeline = true, useGridCache = true, useFused = false;
 	uint32_t batchRows = 1024, rowsPerThread = 8;
 	for (int a = 1; a < argc; a++) {
 		std::string arg = argv[a];
 		if (arg == "--no-pipeline") usePipeline = false;
 		else if (arg == "--no-gc") useGridCache = false;
+		else if (arg == "--fused") useFused = true;
 		else if (arg == "--batch" && a + 1 < argc) batchRows = (uint32_t)std::atoi(argv[++a]);
 		else if (arg == "--rpt" && a + 1 < argc) rowsPerThread = (uint32_t)std::atoi(argv[++a]);
 		// anything else (like the -n64 the makefile passes) is ignored
 	}
 	batchRows = std::max<uint32_t>(8, (batchRows / 8) * 8);
 	rowsPerThread = std::min<uint32_t>(std::max<uint32_t>(1, rowsPerThread), NEUREX_MAX_RPT);
+	if (useFused) useGridCache = false;   // the fused kernel handles one row per thread, so there is no grid cache
 
 	CHECK(vx_device_open(0, &device));
     
@@ -145,7 +148,7 @@ int main(int argc, char** argv) {
 	// }
 
 	// read 32 by 32 rays in the center of ht eimage
-	const int PATCH = 4;
+	const int PATCH = 8;
 	rays.resize(PATCH * PATCH * 3);
 	readRaysFromFile(testingData, PATCH, rays);
 	testingData.close();
@@ -318,13 +321,14 @@ int main(int argc, char** argv) {
 	#pragma endregion
 
 	vx_module_h module_ = nullptr;
-	vx_kernel_h countKernel = nullptr, scatterKernel = nullptr, encodeKernel = nullptr, tensorKernel = nullptr, accumulationKernel = nullptr;
+	vx_kernel_h countKernel = nullptr, scatterKernel = nullptr, encodeKernel = nullptr, tensorKernel = nullptr, accumulationKernel = nullptr, fusedKernel = nullptr;
 	CHECK(vx_module_load_file(device, kernel_file, &module_));
 	CHECK(vx_module_get_kernel(module_, "sampleCountKernel", &countKernel));
 	CHECK(vx_module_get_kernel(module_, "sampleScatterKernel", &scatterKernel));
 	CHECK(vx_module_get_kernel(module_, "encodeKernel", &encodeKernel));
 	CHECK(vx_module_get_kernel(module_, "tensor_kernel_main", &tensorKernel));
 	CHECK(vx_module_get_kernel(module_, "accumulation_kernel_main", &accumulationKernel));
+	CHECK(vx_module_get_kernel(module_, "fusedKernel", &fusedKernel));
 
 	auto makeLaunch = [](vx_kernel_h kernel, void* args, size_t argsSize, uint32_t grid, uint32_t block) {
 		vx_launch_info_t info {};
@@ -338,7 +342,7 @@ int main(int argc, char** argv) {
 		return info;
 	};
 
-	std::cout << "launching kernels (" << (usePipeline ? "pipelined" : "serialized") << ", grid cache " << (useGridCache ? "on" : "off")
+	std::cout << "launching kernels (" << (useFused ? "fused" : usePipeline ? "pipelined" : "serialized") << ", grid cache " << (useGridCache ? "on" : "off")
 	          << ", restricted hashing from level " << RH_START_LEVEL << ", batch " << batchRows << " rows)" << std::endl;
 	auto start = std::chrono::system_clock::now();
 
@@ -386,13 +390,28 @@ int main(int argc, char** argv) {
 	}
 
 	std::vector<vx_event_h> encodeEvents(work.size(), nullptr), mlpEvents(work.size(), nullptr);
-	vx_event_h prev = scatterEvent;
-	for (size_t b = 0; b < work.size(); b++) {
-		// the encoder works through the batches in order on queue 1 ...
-		CHECK(vx_enqueue_launch(q, &encodeInfos[b], 1, &prev, &encodeEvents[b]));
-		prev = encodeEvents[b];
-		// ... and the MLP of batch b only waits for the encoding of batch b, so on queue 2 it can overlap the encoding of batch b+1
-		CHECK(vx_enqueue_launch(q2, &tensorInfos[b], 1, &encodeEvents[b], &mlpEvents[b]));
+	fused_kernel_arg_t fusedArgs {};   // has to stay alive until the queue drains, so it lives at this scope
+	if (useFused) {
+		// one launch: CTA 2p encodes tile s while CTA 2p+1 runs the MLP on tile s-1 (see fusedKernel in kernel.cpp)
+		fusedArgs.e = encodeBaseArgs;
+		fusedArgs.t = tensorBaseArgs;
+		fusedArgs.t.totalRows = layout.totalRows;
+		fusedArgs.t.blockBase = 0;
+		fusedArgs.numPairs    = 2;   // 1 core x 4 warps -> 2 encoder/MLP pairs, all 4 CTAs resident
+		fusedArgs.barrierBase = 0;
+		vx_launch_info_t fusedInfo = makeLaunch(fusedKernel, &fusedArgs, sizeof(fusedArgs), 2 * fusedArgs.numPairs, 8);
+		vx_event_h fusedEvent = nullptr;
+		CHECK(vx_enqueue_launch(q, &fusedInfo, 1, &scatterEvent, &fusedEvent));
+		mlpEvents.assign(1, fusedEvent);   // the accumulation kernel below waits on this one event
+	} else {
+		vx_event_h prev = scatterEvent;
+		for (size_t b = 0; b < work.size(); b++) {
+			// two queues, but each encode waits for the previous MLP, so nothing overlaps (the version that renders correctly).
+			// letting encode b+1 run while MLP b runs gave wrong images in simx
+			CHECK(vx_enqueue_launch(q,  &encodeInfos[b], 1, &prev,            &encodeEvents[b]));
+			CHECK(vx_enqueue_launch(q2, &tensorInfos[b], 1, &encodeEvents[b], &mlpEvents[b]));
+			prev = mlpEvents[b];
+		}
 	}
 
 	// ---- 5. accumulate. waits for every MLP batch
@@ -454,6 +473,7 @@ int main(int argc, char** argv) {
 	vx_kernel_release(encodeKernel);
 	vx_kernel_release(tensorKernel);
 	vx_kernel_release(accumulationKernel);
+	vx_kernel_release(fusedKernel);
 	vx_module_release(module_);
 	if (usePipeline) vx_queue_release(q2);
 	vx_queue_release(q);

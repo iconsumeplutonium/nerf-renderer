@@ -182,13 +182,10 @@ __kernel void encodeKernel(encode_kernel_arg_t* __UNIFORM__ arg) {
 	}
 }
 
-// every thread in this kernel maps to 1 row of the sorted feature matrix (8 rows per block)
-__kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
-	// this kernel is launched once per batch. blockBase makes block indices global, so the scratch buffers
-	// (indexed per block) never overlap between batches, even if two batches are in flight at once
-	const uint32_t blk = arg->blockBase + blockIdx.x;
+// The MLP for ONE tile of 8 sorted rows (block number blk, global). one warp (8 threads) runs it, lane = the thread's row inside the tile.
+// Shared by tensor_kernel_main (one launch per batch) and fusedKernel (consumer warp).
+static inline void mlpTile(const tensor_kernel_arg_t* __UNIFORM__ arg, uint32_t blk, uint32_t lane) {
 	const uint32_t totalRows = arg->totalRows;
-	if (blk * 8 >= totalRows) return;
 	vx_fence();
 
 	const uint16_t* densityW0 = reinterpret_cast<uint16_t*>(arg->densityMLPWeightsAddr[0]);
@@ -217,8 +214,8 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	float* rayPosEncoding     = reinterpret_cast<float*>(arg->rayPosEncodingPtr);
 	uint32_t* rowRayLookup    = reinterpret_cast<uint32_t*>(arg->rowRayLookupPtr);
 
-	uint32_t row = blk * 8 + threadIdx.x;
-	// colorOutput[row * 3] = 7000.0f + threadIdx.x;   // first line after `row` is computed
+	uint32_t row = blk * 8 + lane;
+	// colorOutput[row * 3] = 7000.0f + lane;   // first line after `row` is computed
 	uint32_t rayIndex = (row < totalRows) ? rowRayLookup[row] : 0;
 
 	// multiply input matrix by density layer 1
@@ -238,7 +235,7 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 
 	// add bias, do relu
 	for (int i = 0; i < 64; i++) {
-		densityL2Input[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(densityL1Output[threadIdx.x * 64 + i] + densityB0[i], 0.0f));
+		densityL2Input[lane * 64 + i] = fp32tofp16(fmaxf(densityL1Output[lane * 64 + i] + densityB0[i], 0.0f));
 	}
 	vx_fence();
 
@@ -255,19 +252,19 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	vx_fence();
 
 	for (int i = 0; i < 16; i++) {
-		densityOutput[threadIdx.x * 16 + i] = densityL2Output[threadIdx.x * 16 + i] + densityB1[i];
+		densityOutput[lane * 16 + i] = densityL2Output[lane * 16 + i] + densityB1[i];
 	}
 	vx_fence();
 
 	// set up color input matrix (8x64)
 	for (int i = 0; i < 16; i++) {
-		colorInput[threadIdx.x * 64 + i] = fp32tofp16(densityOutput[threadIdx.x * 16 + i]); // read the output and add bias to lat densy layer
+		colorInput[lane * 64 + i] = fp32tofp16(densityOutput[lane * 16 + i]); // read the output and add bias to lat densy layer
 	}
 	for (int i = 0; i < 27; i++) {
-		colorInput[threadIdx.x * 64 + 16 + i] = fp32tofp16(rayPosEncoding[rayIndex * 27 + i]);
+		colorInput[lane * 64 + 16 + i] = fp32tofp16(rayPosEncoding[rayIndex * 27 + i]);
 	}
 	for (int i = 43; i < 48; i++) {
-		colorInput[threadIdx.x * 64 + i] = 0;
+		colorInput[lane * 64 + i] = 0;
 	}
 
 	vx_fence();
@@ -285,7 +282,7 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	vx_fence();
 	// add bias, do relu
 	for (int i = 0; i < 64; i++) {
-		colorBuf16[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(colorBuf32[threadIdx.x * 64 + i] + colorB0[i], 0.0f));
+		colorBuf16[lane * 64 + i] = fp32tofp16(fmaxf(colorBuf32[lane * 64 + i] + colorB0[i], 0.0f));
 	}
 	vx_fence();
 
@@ -303,7 +300,7 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 
 	// relua nd bias
 	for (int i = 0; i < 64; i++) {
-		colorBuf16[threadIdx.x * 64 + i] = fp32tofp16(fmaxf(colorBuf32[threadIdx.x * 64 + i] + colorB1[i], 0.0f));
+		colorBuf16[lane * 64 + i] = fp32tofp16(fmaxf(colorBuf32[lane * 64 + i] + colorB1[i], 0.0f));
 	}
 	vx_fence();
 
@@ -322,13 +319,70 @@ __kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
 	// bias + sigmoid but only for the real rows and not the fake padded ones
 	if (row < totalRows) {
 		for (int c = 0; c < 3; c++) {
-			float x = colorBuf32[threadIdx.x * 8 + c] + colorB2[c];
+			float x = colorBuf32[lane * 8 + c] + colorB2[c];
 			colorOutput[row * 3 + c] = 1.0f / (1.0f + expf(-x));
 		}
 	}
 }
 
+// every thread in this kernel maps to 1 row of the sorted feature matrix (8 rows per block)
+__kernel void tensor_kernel_main(tensor_kernel_arg_t* __UNIFORM__ arg) {
+	// this kernel is launched once per batch. blockBase makes block indices global, so the scratch buffers
+	// (indexed per block) never overlap between batches, even if two batches are in flight at once
+	const uint32_t blk = arg->blockBase + blockIdx.x;
+	if (blk * 8 >= arg->totalRows) return;
+	mlpTile(arg, blk, threadIdx.x);
+}
 
+// ---------------------------------------------------------------------------------------------------------
+// FUSED PRODUCER / CONSUMER KERNEL (--fused). real pipelining inside ONE launch.
+// grid = 2 * numPairs CTAs of 8 threads (1 warp each). The simx build has 1 core x 4 warps, so use numPairs = 2 (all 4 CTAs resident).
+//   CTA 2p     = encoder  of pair p
+//   CTA 2p + 1 = MLP      of pair p
+// pair p owns tiles p, p + numPairs, p + 2*numPairs, ... (a tile = 8 consecutive sorted rows). Lockstep, one barrier per step:
+//   step s: encoder encodes tile s          |  MLP runs tile s-1 (encoded in the previous step)
+// so the encoding of tile s overlaps the MLP of tile s-1. Both warps run myTiles + 1 steps, then everything is drained.
+// The grid cache is not used here (one row per thread), so no stats are written.
+// Barrier ids barrierBase + pair must not clash with ids that vx_spawn2 uses (it uses the CTA id). NUM_BARRIERS is 8.
+// ---------------------------------------------------------------------------------------------------------
+static inline void encodeTile(const encode_kernel_arg_t* __UNIFORM__ arg, uint32_t tile, uint32_t lane) {
+	const uint32_t row = tile * 8 + lane;
+	const float* sortedPos   = reinterpret_cast<float*>(arg->sortedPosPtr) + (row * 3);
+	const float* lookupTable = reinterpret_cast<float*>(arg->lookupTable);
+	uint16_t* featureBuffer  = reinterpret_cast<uint16_t*>(arg->featureBuffer) + (row * 32);
+
+	vec3 pos = v3(sortedPos[0], sortedPos[1], sortedPos[2]);
+	uint32_t sid = neurexSubgridId(pos);
+	uint32_t hits = 0, misses = 0;
+	for (int level = 0; level < 16; level++) {
+		const float* table = lookupTable + ((size_t)HASH_TABLE_SIZE * 2 * level);
+		float f[2];
+		neurexEncodeLevel(table, level, sid, pos, nullptr, &hits, &misses, f);
+		featureBuffer[level * 2]     = fp32tofp16(f[0]);
+		featureBuffer[level * 2 + 1] = fp32tofp16(f[1]);
+	}
+}
+
+__kernel void fusedKernel(fused_kernel_arg_t* __UNIFORM__ arg) {
+	const uint32_t numPairs   = arg->numPairs;
+	const uint32_t pair       = blockIdx.x >> 1;
+	const bool     isEncoder  = (blockIdx.x & 1u) == 0;
+	const uint32_t lane       = threadIdx.x;
+	const uint32_t totalTiles = arg->t.totalRows / 8;
+	const uint32_t myTiles    = (totalTiles > pair) ? (totalTiles - pair + numPairs - 1) / numPairs : 0;
+	const int      barrierId  = (int)(arg->barrierBase + pair);
+
+	// every warp of the pair runs the same number of steps, so the barrier always has both of them
+	for (uint32_t s = 0; s <= myTiles; s++) {
+		if (isEncoder) {
+			if (s < myTiles) encodeTile(&arg->e, pair + s * numPairs, lane);
+		} else {
+			if (s > 0) mlpTile(&arg->t, pair + (s - 1) * numPairs, lane);
+		}
+		vx_fence();            // make this step's writes visible ...
+		vx_barrier(barrierId, 2);   // ... then wait for the other warp of the pair
+	}
+}
 
 // every thread in this one is also 1 ray
 __kernel void accumulation_kernel_main(accumulation_kernel_arg_t* __UNIFORM__ arg) {

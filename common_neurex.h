@@ -107,6 +107,14 @@ typedef struct {
 	uint64_t colorOut;
 } tensor_kernel_arg_t;
 
+// fused encode + MLP launch (kernel fusedKernel, host flag --fused). e = encode args (rowBase/rowCount/rowsPerThread/useGridCache unused), t = MLP args
+typedef struct {
+	encode_kernel_arg_t e;
+	tensor_kernel_arg_t t;
+	uint32_t numPairs;      // encoder/MLP CTA pairs. grid = 2 * numPairs CTAs of 8 threads
+	uint32_t barrierBase;   // barrier ids barrierBase .. barrierBase + numPairs - 1
+} fused_kernel_arg_t;
+
 typedef struct {
 	uint32_t numRays;
 	uint64_t densityMLPOutputPtr;
