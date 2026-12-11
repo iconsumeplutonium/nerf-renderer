@@ -124,7 +124,7 @@ int main() {
 	// }
 
 	// read 32 by 32 rays in the center of ht eimage
-	const int PATCH = 32;
+	const int PATCH = 8;
 	rays.resize(PATCH * PATCH * 3);
 	readRaysFromFile(testingData, PATCH, rays);
 	testingData.close();
